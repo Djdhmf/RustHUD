@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.ico binary
+*.png binary
+
+# Working notes, not part of the published source.
+docs/superpowers export-ignore
