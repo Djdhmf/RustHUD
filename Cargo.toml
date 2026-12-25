@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "A small game overlay for Windows 11: volume per app, HDR, instant replay"
 license = "MIT"
+repository = "https://github.com/Djdhmf/RustHUD"
 publish = false
 
 [features]

@@ -1,8 +1,10 @@
-# RustHUD
+# RustHUD: a lightweight game overlay for Windows 11
 
-A small overlay for Windows 11 that replaces the parts of Xbox Game Bar people use: volume per app, HDR, instant replay and clips for Discord. One file of 1.8 MB, no installer, no account, no internet connection.
+RustHUD is a small, open source alternative to Xbox Game Bar: a volume mixer for every app, instant replay with clips for Discord, an HDR switch and per-game profiles. It is one portable file of 1.8 MB, written in Rust. No installer, no account, and it never connects to the internet.
 
-<!-- GIF: docs/media/overlay.gif. Alt+G over a game, drag a volume slider, Alt+G again. -->
+**[Download rusthud.exe](https://github.com/Djdhmf/RustHUD/releases/latest/download/rusthud.exe)** for Windows 11, then start it. Nothing to install.
+
+![RustHUD on Windows 11: the per-app volume mixer on the left, instant replay on the right](docs/media/overlay.png)
 
 ## What it does
 
@@ -12,15 +14,13 @@ A small overlay for Windows 11 that replaces the parts of Xbox Game Bar people u
 - **Instant replay.** Keeps the last 30, 60 or 120 seconds of a fullscreen game in memory. `Alt+F8` saves them. Game, Discord and microphone get their own sound tracks.
 - **Trimmer.** Cut a clip, set the volume of each track, and press **Copy for Discord**: an H.264 file under 10 MB is on the clipboard, ready to paste.
 
-<!-- GIF: docs/media/replay.gif. Alt+F8 in a game, click the notification, cut, Copy for Discord. -->
-
 ## Start
 
-1. Download `rusthud.exe` from the releases page and put it where you want to keep it.
+1. [Download `rusthud.exe`](https://github.com/Djdhmf/RustHUD/releases/latest/download/rusthud.exe) and put it where you want to keep it.
 2. Start it. The first start asks for your hotkey, the clip folder, and whether to start with Windows. Replay is off until you turn it on.
 3. Press `Alt+G` in a game. `Esc` closes it. Arrow keys, Tab and Enter work too.
 
-The file is not signed, so Windows will probably warn that it does not know the publisher. To check that your download is the file built on GitHub from this source, compare its checksum with the `.sha256` file of the release:
+The file is not signed, so Windows will probably warn that it does not know the publisher. **More info**, then **Run anyway**, starts it. To check that your download is the file built on GitHub from this source, compare its checksum with the `.sha256` file of the release:
 
 ```powershell
 Get-FileHash .\rusthud.exe
@@ -32,7 +32,7 @@ or ask GitHub directly with its command line tool:
 gh attestation verify rusthud.exe --repo Djdhmf/RustHUD
 ```
 
-## What it costs
+## Memory and CPU use compared with Xbox Game Bar and Medal
 
 All three measured on the same PC on 2026-12-25, one after the other: Core Ultra 9 185H, RTX 4070 Laptop, Windows 11 build 26300.
 
@@ -53,7 +53,7 @@ RustHUD alone:
 | From hotkey to first picture, while something else is moving on screen | 19 ms, 39 ms at worst |
 | The same on a desktop where nothing moves | about 75 ms, because Windows' compositor sleeps then |
 
-## Anti-cheat
+## Is it safe with anti-cheat?
 
 RustHUD puts nothing into a game. It does not inject code, hook the game's graphics, read its memory or install a driver. The overlay is an ordinary window, and replay uses the screen and sound capture that Windows offers to every program.
 
