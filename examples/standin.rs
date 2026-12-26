@@ -1,6 +1,9 @@
 //! A stand-in game for the live tests: a black borderless fullscreen window. It writes its process
 //! ID and every gain or loss of focus to `rusthud-standin.log` in the temp folder. If a file named
-//! `rusthud-standin.flash` is there, it also turns white with a quiet beep once a second.
+//! `rusthud-standin.flash` is there, it also turns white with a quiet beep once a second. With one
+//! named `rusthud-standin.exclusive` it takes the whole display through Direct3D, as many games'
+//! "fullscreen" setting does, and notes every loss of it. `flip` in that file asks for the newer
+//! kind of swap chain.
 #![windows_subsystem = "windows"]
 
 use std::{
@@ -15,8 +18,17 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::*, Graphics::Gdi::*, Media::Audio::*, System::Com::*,
-        System::Performance::QueryPerformanceCounter, UI::WindowsAndMessaging::*,
+        Foundation::*,
+        Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+            Gdi::*,
+        },
+        Media::Audio::*,
+        System::Com::*,
+        System::Performance::QueryPerformanceCounter,
+        UI::WindowsAndMessaging::*,
     },
     core::{Result, w},
 };
@@ -62,12 +74,90 @@ fn main() -> Result<()> {
             thread::spawn(play);
             SetTimer(Some(hwnd), FLASH, 1000, None);
         }
+        let exclusive = std::env::temp_dir().join("rusthud-standin.exclusive");
+        if let Ok(kind) = std::fs::read_to_string(exclusive) {
+            return play_exclusively(hwnd, width as u32, height as u32, kind.trim() == "flip");
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             DispatchMessageW(&msg);
         }
     }
     Ok(())
+}
+
+/// Shows changing pictures in exclusive fullscreen until the window is closed.
+fn play_exclusively(hwnd: HWND, width: u32, height: u32, flip: bool) -> Result<()> {
+    let desc = DXGI_SWAP_CHAIN_DESC {
+        BufferDesc: DXGI_MODE_DESC {
+            Width: width,
+            Height: height,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ..Default::default()
+        },
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        OutputWindow: hwnd,
+        Windowed: true.into(),
+        SwapEffect: if flip { DXGI_SWAP_EFFECT_FLIP_DISCARD } else { DXGI_SWAP_EFFECT_DISCARD },
+        Flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH.0 as u32,
+    };
+    let (mut swap, mut device, mut context) = (None, None, None);
+    unsafe {
+        D3D11CreateDeviceAndSwapChain(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&desc),
+            Some(&mut swap),
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        let (swap, device, context) = (swap.unwrap(), device.unwrap(), context.unwrap());
+        let (mut before, mut turn) = (None, 0u32);
+        if GetForegroundWindow() != hwnd {
+            // Windows may refuse the front on a PC nobody uses, but restoring a window gives it.
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    let _ = swap.SetFullscreenState(false, None);
+                    return Ok(());
+                }
+                DispatchMessageW(&msg);
+            }
+            let mut on = windows::core::BOOL(0);
+            let _ = swap.GetFullscreenState(Some(&mut on), None);
+            // Games take the display back when the player returns to them.
+            if !on.as_bool() && GetForegroundWindow() == hwnd {
+                on = swap.SetFullscreenState(true, None).is_ok().into();
+                let flags = DXGI_SWAP_CHAIN_FLAG(desc.Flags as i32);
+                swap.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, flags)?;
+            }
+            let state = (on.as_bool(), IsIconic(hwnd).as_bool());
+            if before.replace(state) != Some(state) {
+                log(&format!("exclusive {} minimized {}", state.0, state.1));
+            }
+            turn += 1;
+            let buffer: ID3D11Texture2D = swap.GetBuffer(0)?;
+            let mut view = None;
+            device.CreateRenderTargetView(&buffer, None, Some(&mut view))?;
+            let blue = 0.1 + (turn % 60) as f32 / 600.0;
+            context.ClearRenderTargetView(view.as_ref().unwrap(), &[0.0, 0.0, blue, 1.0]);
+            drop((view, buffer));
+            if swap.Present(1, DXGI_PRESENT(0)) == DXGI_STATUS_OCCLUDED {
+                sleep(Duration::from_millis(15));
+            }
+        }
+    }
 }
 
 extern "system" fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

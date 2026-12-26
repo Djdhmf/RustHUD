@@ -6,6 +6,17 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+impl Hotkey {
+    /// Whether it is a single key, which other programs may want for themselves.
+    pub fn is_alone(self) -> bool {
+        self.modifiers == 0
+    }
+
+    fn is_f_key(self) -> bool {
+        (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&self.vk)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum HotkeyError {
     #[error("The hotkey is empty.")]
@@ -35,7 +46,8 @@ const NAMED: [(&str, VIRTUAL_KEY); 8] = [
 ];
 
 /// Combinations nearly every program uses. Claiming one would take it away from all of them.
-const COMMON: [&str; 13] = [
+const COMMON: [&str; 14] = [
+    "F12",
     "Alt+F4",
     "Alt+Tab",
     "Alt+Space",
@@ -69,10 +81,12 @@ pub fn parse(text: &str) -> Result<Hotkey, HotkeyError> {
         };
     }
     let vk = key_code(key).ok_or_else(|| HotkeyError::UnknownKey((*key).into()))?;
-    if modifiers == 0 {
+    let hotkey = Hotkey { modifiers, vk };
+    // Letters and the like are needed for typing.
+    if hotkey.is_alone() && !hotkey.is_f_key() {
         return Err(HotkeyError::NoModifier);
     }
-    Ok(Hotkey { modifiers, vk })
+    Ok(hotkey)
 }
 
 /// The text `parse` reads, or `None` for a key it has no name for.
@@ -94,11 +108,10 @@ pub fn describe(key: Hotkey) -> Option<String> {
 /// Whether keys someone pressed make a sensible hotkey, and if so their text.
 pub fn check(key: Hotkey) -> Result<String, HotkeyError> {
     let text = describe(key).ok_or(HotkeyError::Unusable)?;
-    let is_f_key = (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&key.vk);
-    if key.modifiers == 0 {
+    if key.is_alone() && !key.is_f_key() {
         return Err(HotkeyError::NoModifier);
     }
-    if key.modifiers == MOD_SHIFT.0 && !is_f_key {
+    if key.modifiers == MOD_SHIFT.0 && !key.is_f_key() {
         return Err(HotkeyError::Typing);
     }
     if COMMON.contains(&text.as_str()) { Err(HotkeyError::Common(text)) } else { Ok(text) }
@@ -139,6 +152,17 @@ mod tests {
     #[test]
     fn rejects_hotkey_without_modifier() {
         assert_eq!(parse("G"), Err(HotkeyError::NoModifier));
+    }
+
+    #[test]
+    fn an_f_key_is_enough_on_its_own() {
+        let alone = Hotkey { modifiers: 0, vk: VK_F8.0 as u32 };
+        assert_eq!(parse("F8"), Ok(alone));
+        assert_eq!(check(alone).as_deref(), Ok("F8"));
+        assert!(alone.is_alone());
+        // Windows keeps this one for debuggers.
+        let debugger = check(Hotkey { modifiers: 0, vk: VK_F12.0 as u32 });
+        assert_eq!(debugger, Err(HotkeyError::Common("F12".into())));
     }
 
     #[test]

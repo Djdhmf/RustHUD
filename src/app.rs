@@ -1,11 +1,11 @@
 use crate::{
     audio::{control::Audio, devices, model::Output},
-    autostart,
+    autostart, chime,
     config::{Config, ConfigError, ConfigStore, LoadState, Profile, Sound},
     events::{self, Command, Event},
     folder,
     foreground::{self, ForegroundApp},
-    hotkey::{self, Hotkey},
+    hotkey::{self, Hotkey, HotkeyError},
     overlay::{
         focus::FocusKeeper,
         layout::{ACCENTS, CLIP, ControlId, LENGTHS, PROFILE_LIST_MAX, RECENT_CLIPS},
@@ -272,14 +272,17 @@ impl App {
         }
     }
 
-    /// Claims the key that saves a clip only while replay is on.
+    /// Claims the key that saves a clip only while replay is on. A key without modifiers is
+    /// claimed only while a game is recorded, so that every other program keeps it.
     fn register_save_hotkey(&mut self) {
         let hwnd = Some(self.controller);
         unsafe {
             let _ = UnregisterHotKey(hwnd, SAVE_HOTKEY_ID);
         }
         let replay = &self.store.config.replay;
-        if !replay.enabled {
+        let recording = self.recording.as_ref().is_some_and(|found| !found.paused);
+        let alone = hotkey::parse(&replay.save_hotkey).is_ok_and(Hotkey::is_alone);
+        if !replay.enabled || alone && !recording || self.capture.is_some() {
             return;
         }
         let text = replay.save_hotkey.clone();
@@ -348,6 +351,10 @@ impl App {
 
     fn accept_key(&mut self, id: i32, key: Hotkey) -> std::result::Result<(), String> {
         let text = hotkey::check(key).map_err(|error| error.to_string())?;
+        if id == HOTKEY_ID && key.is_alone() {
+            // This one is claimed all the time.
+            return Err(HotkeyError::NoModifier.to_string());
+        }
         let config = &mut self.store.config;
         let (chosen, other, taken) = if id == HOTKEY_ID {
             (&mut config.hotkey, &config.replay.save_hotkey, "Those keys already save a clip.")
@@ -795,6 +802,11 @@ impl App {
             Ok(exit) => exit,
             Err(error) => {
                 tracing::warn!(%error, exe = %app.exe.display(), "could not watch the game");
+                // Some anti-cheats refuse it. Coming back to the game must not repeat this.
+                if self.unwatchable.replace(app.pid) != Some(app.pid) {
+                    let detail = "Windows does not let RustHUD see when this game closes.";
+                    self.notify("Replay is not available here", detail);
+                }
                 return;
             }
         };
@@ -811,19 +823,26 @@ impl App {
         let (tell, pid) = (self.teller(), app.pid);
         let recorder = Recorder::start(options, move || tell(News::Failed(pid)));
         self.recording = Some(Recording { app, recorder, paused: false, _exit: exit });
+        self.register_save_hotkey();
     }
 
     fn pause_recording(&mut self, pause: bool) {
         let Some(recording) = &mut self.recording else { return };
         if recording.paused != pause {
             recording.paused = pause;
-            if pause { recording.recorder.pause() } else { recording.recorder.resume() }
+            if pause {
+                recording.recorder.pause()
+            } else {
+                recording.recorder.resume()
+            }
+            self.register_save_hotkey();
         }
     }
 
     fn stop_recording(&mut self) {
         if self.recording.take().is_some() {
             report("show the overlay to recordings", self.overlay.hide_from_capture(false));
+            self.register_save_hotkey();
         }
     }
 
@@ -852,6 +871,7 @@ impl App {
                     let toast =
                         Toast { title, detail: Some(detail), good: true, opens: Some(path) };
                     report("show a notification", self.overlay.notify(toast));
+                    chime::play(true);
                     if self.overlay.replay_open() {
                         self.load_clips();
                     }
@@ -865,6 +885,7 @@ impl App {
                         _ => "The file could not be written. See the log for details.",
                     };
                     self.notify("Clip not saved", detail);
+                    chime::play(false);
                 }
                 News::Folder(answer) => self.folder_chosen(answer),
                 News::Thumbnail(path, pixels) => {
@@ -891,6 +912,7 @@ impl App {
         let clip = recorded.and_then(|found| Some((found.recorder.clip()?, &found.app.name)));
         let Some((clip, game)) = clip else {
             let detail = "Replay records while a fullscreen game is in front.";
+            chime::play(false);
             return self.notify("Nothing to save yet", detail);
         };
         let (tell, folder, game) = (self.teller(), self.clip_folder.clone(), game.clone());

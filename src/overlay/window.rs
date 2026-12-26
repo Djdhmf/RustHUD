@@ -134,6 +134,12 @@ impl Panel {
         Ok(())
     }
 
+    /// Puts the panel above other windows that stay on top, such as some borderless games.
+    pub fn raise(&self) -> Result<()> {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        unsafe { SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) }
+    }
+
     pub fn draw(
         &self,
         renderer: &Renderer,

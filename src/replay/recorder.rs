@@ -35,7 +35,15 @@ use windows::{
 };
 
 const FPS: u32 = 60;
+/// Enough for 2560x1600. Larger displays get more, in step with their pixels.
 const BITS_PER_SECOND: u32 = 16_000_000;
+const MOST_BITS_PER_SECOND: u32 = 32_000_000;
+
+fn bits_per_second(width: u32, height: u32) -> u32 {
+    let share = width as u64 * height as u64 * BITS_PER_SECOND as u64 / (2560 * 1600);
+    share.clamp(BITS_PER_SECOND as u64, MOST_BITS_PER_SECOND as u64) as u32
+}
+
 /// Textures handed to the encoder in turn.
 const TARGETS: usize = 8;
 /// How long to wait for sound that Windows delivers late.
@@ -189,7 +197,7 @@ fn record_picture(shared: &Shared, window: HWND) -> Result<()> {
         width,
         height,
         fps: FPS,
-        bits_per_second: BITS_PER_SECOND,
+        bits_per_second: bits_per_second(width, height),
         // The buffer can start at any keyframe.
         keyframe_every: FPS,
     };
@@ -383,4 +391,17 @@ fn record_sound(shared: &Shared, game: u32) -> Result<()> {
         sleep(Duration::from_millis(10));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_4k_display_gets_more_bits() {
+        assert_eq!(bits_per_second(1920, 1080), 16_000_000);
+        assert_eq!(bits_per_second(2560, 1600), 16_000_000);
+        assert_eq!(bits_per_second(3840, 2160), 32_000_000);
+        assert_eq!(bits_per_second(7680, 4320), 32_000_000);
+    }
 }

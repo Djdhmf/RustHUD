@@ -600,18 +600,32 @@ fn live_replay_records_a_game_by_itself_and_saves_it() {
     app.clip_folder = dir.path().join("clips");
     app.command(Command::SaveClip);
     assert!(app.saving.is_empty(), "there is nothing to save");
-    app.store.config.replay.enabled = true;
-    app.watch_foreground();
+    // One key without modifiers belongs to RustHUD only while a game is recorded.
+    let [(_, key)] = free_keys(HOT_KEY_MODIFIERS(0));
+    app.store.config.replay.save_hotkey = key.clone();
+    app.toggle_replay();
+    assert!(is_free(&key));
     let game = common::Game::start_flashing();
     app.wait_for("recording to start", |app| app.recording.is_some());
+    assert!(!is_free(&key));
     assert_eq!(app.recording.as_ref().unwrap().app.pid, game.pid);
 
     // Another window in front pauses, the game resumes.
     let paused = |app: &App| app.recording.as_ref().unwrap().paused;
     app.handle(Event::Foreground(unsafe { GetShellWindow() }));
-    assert!(paused(&app));
+    assert!(paused(&app) && is_free(&key));
     app.handle(Event::Foreground(game.hwnd));
-    assert!(!paused(&app));
+    assert!(!paused(&app) && !is_free(&key));
+
+    // One press saves by itself, without opening anything.
+    app.run_for(Duration::from_millis(2500));
+    let pressed = WPARAM(SAVE_HOTKEY_ID as usize);
+    unsafe { SendMessageW(app.controller, WM_HOTKEY, Some(pressed), None) };
+    let root = app.clip_folder.clone();
+    app.wait_for("the clip", |_| !clips::recent(&root, 1).is_empty());
+    assert!(!app.overlay.is_open());
+    app.wait_for("saving to end", |app| app.saving.iter().all(JoinHandle::is_finished));
+    fs::remove_dir_all(&root).unwrap();
 
     app.command(Command::Open);
     app.run_for(Duration::from_millis(300));
@@ -675,4 +689,32 @@ fn live_replay_records_a_game_by_itself_and_saves_it() {
     app.wait_for("recording to stop", |app| app.recording.is_none());
     app.dismiss();
     app.run_for(Duration::from_millis(400));
+}
+
+/// The first clip saved in a real game once threw it out of fullscreen.
+#[test]
+#[ignore = "takes the whole display with a stand-in game for some seconds"]
+fn live_saving_leaves_an_exclusive_fullscreen_game_alone() {
+    for kind in ["blt", "flip"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.controller = create_controller().unwrap();
+        app.clip_folder = dir.path().join("clips");
+        app.toggle_replay();
+        let game = common::Game::start_exclusive(kind);
+        assert!(game.in_front() && foreground::display_is_taken(), "{:?}", common::focus_log());
+        app.wait_for("recording to start", |app| app.recording.is_some());
+        app.run_for(Duration::from_millis(2000));
+        let before = common::focus_log();
+        for number in 1..=2 {
+            app.command(Command::SaveClip);
+            let root = app.clip_folder.clone();
+            app.wait_for("the clip", |_| clips::recent(&root, 9).len() == number);
+            app.run_for(Duration::from_millis(1200));
+        }
+        assert_eq!(common::focus_log(), before, "{kind}: the game was disturbed");
+        assert!(game.in_front() && foreground::display_is_taken());
+        drop(game);
+        app.wait_for("the notification", |app| app.overlay.dismiss_toast().unwrap().is_some());
+    }
 }

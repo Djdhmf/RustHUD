@@ -11,7 +11,7 @@ RustHUD is a small, open source alternative to Xbox Game Bar: a volume mixer for
 - **Volume per app.** Every app that plays sound, with live meters. Switch between speakers and headset with one click.
 - **Game profiles.** HDR, sound output and power mode per game. They apply when the game starts and go back when it closes, even after a crash.
 - **HDR button** for displays that support it.
-- **Instant replay.** Keeps the last 30, 60 or 120 seconds of a fullscreen game in memory. `Alt+F8` saves them. Game, Discord and microphone get their own sound tracks.
+- **Instant replay.** Keeps the last 30, 60 or 120 seconds of a fullscreen game in memory. `Alt+F8` saves them, or a single key such as `F8` if you prefer. Game, Discord and microphone get their own sound tracks.
 - **Trimmer.** Cut a clip, set the volume of each track, and press **Copy for Discord**: an H.264 file under 10 MB is on the clipboard, ready to paste.
 
 ## Start
@@ -66,7 +66,7 @@ Nobody can promise that an anti-cheat accepts a program, so this page does not e
 
 - Windows 11 only. Replay needs a video encoder on the graphics card that drives the display.
 - Replay records fullscreen and borderless games, not windowed ones, and pauses while another window is in front.
-- Games in exclusive fullscreen may cover the overlay. Borderless fullscreen works.
+- Borderless fullscreen is the best setting for a game. In exclusive fullscreen Windows shows nothing over the game: saving a clip works and a short sound confirms it, but the notification waits until you leave fullscreen, and opening the overlay takes you out of it.
 - HDR games are recorded in normal color.
 - Tested on one PC so far. Reports from other graphics cards are welcome.
 

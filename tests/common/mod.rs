@@ -86,6 +86,16 @@ impl Game {
         game
     }
 
+    /// Like `start`, but in exclusive fullscreen through Direct3D.
+    pub fn start_exclusive(kind: &str) -> Self {
+        let wish = std::env::temp_dir().join("rusthud-standin.exclusive");
+        fs::write(&wish, kind).unwrap();
+        let game = Self::start();
+        sleep(Duration::from_millis(2500));
+        let _ = fs::remove_file(wish);
+        game
+    }
+
     pub fn in_front(&self) -> bool {
         unsafe { GetForegroundWindow() == self.hwnd }
     }

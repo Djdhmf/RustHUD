@@ -44,6 +44,12 @@ impl ToastQueue {
         Some(toast)
     }
 
+    /// Empties the queue and returns the newest toast that was still to be seen.
+    pub fn withdraw(&mut self, now: Instant) -> Option<Toast> {
+        let newest = self.scheduled.drain(..).next_back();
+        newest.filter(|(_, start)| *start + SHOWN_FOR > now).map(|(toast, _)| toast)
+    }
+
     pub fn current(&self, now: Instant) -> Option<&Toast> {
         self.active(now).map(|(toast, _)| toast)
     }
@@ -79,6 +85,17 @@ mod tests {
         assert_eq!(q.next_change(now + 1000 * MS), Some(4000 * MS));
         assert_eq!(q.current(now + 5000 * MS), Some(&toast("c")));
         assert_eq!(q.dismiss(now + 9000 * MS), None);
+    }
+
+    #[test]
+    fn withdrawing_keeps_only_the_newest_unseen_one() {
+        let (mut q, now) = (ToastQueue::default(), Instant::now());
+        q.push(toast("a"), now);
+        q.push(toast("b"), now);
+        assert_eq!(q.withdraw(now + 1000 * MS), Some(toast("b")));
+        assert_eq!(q.next_change(now + 1000 * MS), None);
+        q.push(toast("c"), now);
+        assert_eq!(q.withdraw(now + 4000 * MS), None);
     }
 
     #[test]

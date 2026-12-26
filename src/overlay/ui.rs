@@ -474,9 +474,11 @@ fn button_row(c: &Canvas, id: ControlId, rect: RectDip, view: &View, state: &Int
     let row = RectDip { x, y: rect.y - (LABEL - rect.h) / 2.0, w: rect.x - x, h: LABEL };
     let (title, key, note) = match id {
         ControlId::OpenKey => ("Open and close", Some(&view.open_key), "Works in any app"),
-        ControlId::SaveKey => {
-            ("Save a clip", Some(&view.save_key), "Works while instant replay is on")
-        }
+        ControlId::SaveKey => (
+            "Save a clip",
+            Some(&view.save_key),
+            "With instant replay on. A single F key works too",
+        ),
         _ => ("Clip folder", None, view.folder.as_str()),
     };
     let listening = key.is_some_and(|key| key.listening);

@@ -12,7 +12,7 @@ use super::{
     ui::{self, Interaction, MixerView, View},
     window::{Panel, PanelKind},
 };
-use crate::events::PointerAction;
+use crate::{events::PointerAction, foreground};
 use std::time::{Duration, Instant};
 use windows::{
     Win32::{
@@ -43,6 +43,9 @@ pub mod timer {
     pub const TOAST: usize = 3;
     pub const AUDIO: usize = 4;
 }
+
+/// How often to look whether a waiting notification can be shown.
+const HELD_POLL_MS: u32 = 1000;
 
 /// What the app should do after the overlay handled some input.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -121,6 +124,9 @@ pub struct Overlay {
     toast: Floating,
     toasts: ToastQueue,
     toast_state: Interaction,
+    /// The newest toast that could not be shown because a game owned the display.
+    held: Option<Toast>,
+    display_is_taken: fn() -> bool,
     pads: Pads,
     pad_nav: GamepadNav,
     view: View,
@@ -143,6 +149,8 @@ impl Overlay {
             toast: Floating::new(&renderer, PanelKind::Toast)?,
             toasts: ToastQueue::default(),
             toast_state: Interaction::default(),
+            held: None,
+            display_is_taken: foreground::display_is_taken,
             pads: Pads::default(),
             pad_nav: GamepadNav::default(),
             renderer,
@@ -405,7 +413,8 @@ impl Overlay {
         Ok(Response::None)
     }
 
-    /// Shows a message in the corner without taking focus.
+    /// Shows a message in the corner without taking focus. While a game owns the display it waits
+    /// until the game lets go, because showing it would throw the game out of fullscreen.
     pub fn notify(&mut self, toast: Toast) -> Result<()> {
         self.toasts.push(toast, Instant::now());
         self.refresh_toast()
@@ -415,16 +424,26 @@ impl Overlay {
     pub fn refresh_toast(&mut self) -> Result<()> {
         let now = Instant::now();
         let hwnd = Some(self.bar.panel.hwnd);
+        if (self.display_is_taken)() {
+            self.held = self.toasts.withdraw(now).or(self.held.take());
+        } else if let Some(toast) = self.held.take() {
+            self.toasts.push(toast, now);
+        }
         let left = self.toasts.next_change(now);
         if let Some(left) = left {
             let (work, dpi) = monitor_of(unsafe { GetForegroundWindow() });
             self.toast.layout = layout::toast(work, dpi);
             self.toast.panel.place(self.toast.layout.bounds, self.toast.layout.dpi)?;
+            self.toast.panel.raise()?;
             self.with_recovery(Self::draw_toast)?;
             unsafe { SetTimer(hwnd, timer::TOAST, left.as_millis() as u32 + 1, None) };
         } else {
             unsafe {
-                let _ = KillTimer(hwnd, timer::TOAST);
+                if self.held.is_some() {
+                    SetTimer(hwnd, timer::TOAST, HELD_POLL_MS, None);
+                } else {
+                    let _ = KillTimer(hwnd, timer::TOAST);
+                }
             }
             // Windows may not report the mouse leaving a window that disappears under it.
             self.toast_state = Interaction::default();
@@ -783,6 +802,23 @@ mod tests {
         assert_eq!(send(PointerAction::Up, 9), Response::Toast);
         assert_eq!(o.dismiss_toast().unwrap(), Some(toast));
         assert!(!o.toast.motion.is_open());
+    }
+
+    #[test]
+    fn a_notification_waits_while_a_game_owns_the_display() {
+        let mut o = overlay(false);
+        let toast = |title: &str| Toast { title: title.into(), ..Default::default() };
+        let place = o.toast.panel.bounds();
+        o.display_is_taken = || true;
+        o.notify(toast("first")).unwrap();
+        o.notify(toast("second")).unwrap();
+        o.refresh_toast().unwrap();
+        assert!(!o.toast.panel.is_visible() && !o.toast.motion.is_open());
+        assert_eq!(o.toast.panel.bounds(), place, "the window must not be touched");
+        o.display_is_taken = || false;
+        o.refresh_toast().unwrap();
+        assert_eq!(o.dismiss_toast().unwrap(), Some(toast("second")));
+        assert_eq!(o.dismiss_toast().unwrap(), None);
     }
 
     #[test]

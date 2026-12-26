@@ -10,7 +10,10 @@ use windows::{
         },
         Storage::FileSystem::*,
         System::Threading::*,
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState},
+            WindowsAndMessaging::*,
+        },
     },
     core::{HSTRING, PWSTR, Result, w},
 };
@@ -98,6 +101,13 @@ pub(crate) fn exe_path(pid: u32) -> Result<PathBuf> {
         queried?;
         Ok(String::from_utf16_lossy(&buffer[..len as usize]).into())
     }
+}
+
+/// Whether a program owns the whole display through Direct3D. Any window shown then either stays
+/// invisible or throws the game out of fullscreen.
+pub fn display_is_taken() -> bool {
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
 /// True for exclusive or borderless fullscreen. A maximised window with a title bar is not,

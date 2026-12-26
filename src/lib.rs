@@ -1,6 +1,7 @@
 pub mod app;
 pub mod audio;
 pub mod autostart;
+pub mod chime;
 #[cfg(test)]
 #[path = "../tests/common/mod.rs"]
 mod common;
