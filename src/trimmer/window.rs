@@ -1,10 +1,10 @@
 //! The trimmer's window: shows pictures, plays sound, and runs the export.
 //!
-//! Windows runs a loop of its own while a window is dragged or resized. The window procedure
-//! therefore only notes what happened, and `pump` can also be called from inside that loop.
+//! The window procedure only notes what happened. The main window calls `pump`, also from inside the
+//! loops that Windows runs while a window is dragged or resized.
 
 use super::{
-    model::{Export, Layout, Model, SMALLEST},
+    model::{Export, Layout, Model},
     speaker::Speaker,
     ui,
 };
@@ -25,7 +25,6 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
-    ffi::c_void,
     io,
     path::PathBuf,
     sync::{
@@ -40,12 +39,8 @@ use windows::{
         Foundation::*,
         Graphics::{
             Direct3D11::*,
-            Dwm::*,
             Dxgi::{Common::*, *},
-            Gdi::{
-                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-                ScreenToClient, ValidateRect,
-            },
+            Gdi::{ScreenToClient, ValidateRect},
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
@@ -53,7 +48,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, HSTRING, PCWSTR, Result, w},
+    core::{PCWSTR, Result, w},
 };
 
 #[cfg(test)]
@@ -63,11 +58,10 @@ mod live;
 const CLASS: PCWSTR = w!("RustHUDTrimmer");
 /// Posted by other threads after adding to `Window::news`.
 const WM_NEWS: u32 = WM_APP + 1;
-/// Keeps things going inside Windows' own loop.
-const MODAL: usize = 1;
+/// Sent to the parent when the user wants to leave the clip.
+pub const WM_BACK: u32 = WM_APP + 3;
 /// How long decoding may hold up everything else at a time.
 const SLICE: Duration = Duration::from_millis(12);
-const SIZE: (f32, f32) = (960.0, 800.0);
 
 #[derive(Debug, Clone, Copy)]
 enum Input {
@@ -134,7 +128,8 @@ struct Window {
     news: Arc<Mutex<Vec<News>>>,
 }
 
-pub fn create(path: PathBuf, title: &str, movie: Movie, theme: Theme) -> Result<HWND> {
+/// Opens a clip inside another window of this thread. There is one at a time.
+pub fn create(parent: HWND, area: RECT, path: PathBuf, movie: Movie, theme: Theme) -> Result<HWND> {
     static REGISTER: Once = Once::new();
     load_media()?;
     let hwnd = unsafe {
@@ -144,31 +139,25 @@ pub fn create(path: PathBuf, title: &str, movie: Movie, theme: Theme) -> Result<
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hIcon: LoadIconW(Some(instance), PCWSTR(std::ptr::without_provenance(1)))
-                    .unwrap_or_default(),
                 lpszClassName: CLASS,
                 ..Default::default()
             });
         });
         CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP,
+            WINDOW_EX_STYLE(0),
             CLASS,
-            &HSTRING::from(title),
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            None,
+            w!("Clip"),
+            WS_CHILD,
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            Some(parent),
             None,
             Some(instance),
             None,
         )?
     };
-    dress(hwnd);
-    if let Err(error) = place(hwnd) {
-        tracing::warn!(%error, "the trimmer stays where Windows put it");
-    }
     let movie = Arc::new(movie);
     let size = (movie.format.width, movie.format.height);
     let mut window = Window {
@@ -176,7 +165,7 @@ pub fn create(path: PathBuf, title: &str, movie: Movie, theme: Theme) -> Result<
         path,
         theme,
         model: Model::new(movie.length, size, &movie.parts()),
-        layout: Layout::new(SIZE.0, SIZE.1, 0),
+        layout: Layout::new(8.0, 8.0, 0),
         screen: None,
         rebuilt: Instant::now(),
         sound: None,
@@ -207,40 +196,27 @@ pub fn create(path: PathBuf, title: &str, movie: Movie, theme: Theme) -> Result<
     thread::spawn(move || tell(News::Sound(Sound::load(&movie))));
     WINDOW.set(Some(window));
     unsafe {
-        let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-        let _ = SetForegroundWindow(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
     }
     Ok(hwnd)
 }
 
-/// Handles messages until the window is closed.
-pub fn run() {
-    let mut msg = MSG::default();
-    loop {
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-            if msg.message == WM_QUIT {
-                return;
-            }
-            unsafe {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-        unsafe {
-            if pump() {
-                // Paces playing to the display.
-                if DwmFlush().is_err() {
-                    thread::sleep(Duration::from_millis(10));
-                }
-            } else {
-                let _ = WaitMessage();
-            }
-        }
+/// Ends playing and exporting, and removes the window.
+pub fn close(hwnd: HWND) {
+    let window = WINDOW.with(|window| window.try_borrow_mut().ok().and_then(|mut all| all.take()));
+    // Hidden first, because stopping an export can take a moment.
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+    drop(window);
+    INPUT.with_borrow_mut(VecDeque::clear);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
     }
 }
 
 /// Works through what happened. Returns whether there is more to do without further input.
-fn pump() -> bool {
+pub fn pump() -> bool {
     WINDOW.with(|window| {
         // Taken already when Windows calls back while this very function is at work.
         let Ok(mut window) = window.try_borrow_mut() else { return false };
@@ -257,36 +233,6 @@ fn cannot_decode(movie: &Movie) -> String {
         "This clip cannot be shown. See the log for details.".into()
     } else {
         "Windows needs \"HEVC Video Extensions\" from the Microsoft Store to show this clip.".into()
-    }
-}
-
-/// A dark title bar in the color of the window.
-fn dress(hwnd: HWND) {
-    let [r, g, b, _] = ui::BACKGROUND.map(|v| (v * 255.0).round() as u32);
-    let (dark, caption) = (BOOL(1), COLORREF(b << 16 | g << 8 | r));
-    unsafe {
-        let set = |attribute, value: *const c_void| {
-            // Looks only, and older versions of Windows do not know all of them.
-            let _ = DwmSetWindowAttribute(hwnd, attribute, value, 4);
-        };
-        set(DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast());
-        set(DWMWA_CAPTION_COLOR, (&raw const caption).cast());
-    }
-}
-
-/// In the middle of its display, as large as it should be or as fits.
-fn place(hwnd: HWND) -> Result<()> {
-    unsafe {
-        let mut info =
-            MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-        let work = info.rcWork;
-        let (w, h) = (work.right - work.left, work.bottom - work.top);
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let width = ((SIZE.0 * scale) as i32).min(w * 9 / 10);
-        let height = ((SIZE.1 * scale) as i32).min(h * 9 / 10);
-        let (x, y) = (work.left + (w - width) / 2, work.top + (h - height) / 2);
-        SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
     }
 }
 
@@ -670,6 +616,14 @@ impl Drop for Window {
     }
 }
 
+fn back(hwnd: HWND) {
+    unsafe {
+        if let Ok(parent) = GetParent(hwnd) {
+            let _ = PostMessageW(Some(parent), WM_BACK, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
 extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let push = |input| INPUT.with_borrow_mut(|all| all.push_back(input));
     let (x, y) = (lp.0 as u16 as i16 as i32, (lp.0 >> 16) as u16 as i16 as i32);
@@ -688,7 +642,10 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_MOUSELEAVE => push(Input::Leave),
         WM_LBUTTONDOWN => {
-            unsafe { SetCapture(hwnd) };
+            unsafe {
+                let _ = SetFocus(Some(hwnd));
+                SetCapture(hwnd);
+            }
             push(Input::Down(x, y));
         }
         WM_LBUTTONUP => {
@@ -706,6 +663,9 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             push(Input::Move(at.x, at.y));
             push(Input::Wheel((wp.0 >> 16) as i16 as i32));
         }
+        // The keys of the main window that mean the same here.
+        WM_KEYDOWN if wp.0 as u16 == VK_ESCAPE.0 => back(hwnd),
+        WM_XBUTTONUP if (wp.0 >> 16) as u16 == XBUTTON1 => back(hwnd),
         WM_KEYDOWN => push(Input::Key(wp.0 as u16)),
         WM_NEWS => push(Input::News),
         WM_SIZE => {
@@ -713,30 +673,6 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             // Drawn at once, or the window would show gaps while it is resized.
             pump();
         }
-        WM_ENTERSIZEMOVE => unsafe {
-            SetTimer(Some(hwnd), MODAL, 10, None);
-        },
-        WM_EXITSIZEMOVE => unsafe {
-            let _ = KillTimer(Some(hwnd), MODAL);
-        },
-        WM_TIMER => {
-            pump();
-        }
-        WM_GETMINMAXINFO => unsafe {
-            let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            let info = &mut *(lp.0 as *mut MINMAXINFO);
-            info.ptMinTrackSize = POINT {
-                x: (SMALLEST.0 * scale) as i32 + 16,
-                y: ((SMALLEST.1 + 40.0) * scale) as i32,
-            };
-        },
-        WM_DPICHANGED => unsafe {
-            let to = &*(lp.0 as *const RECT);
-            let (w, h) = (to.right - to.left, to.bottom - to.top);
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-            let _ = SetWindowPos(hwnd, None, to.left, to.top, w, h, flags);
-            push(Input::Resized);
-        },
         WM_PAINT => {
             unsafe {
                 let _ = ValidateRect(Some(hwnd), None);
@@ -744,25 +680,6 @@ extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             push(Input::Repaint);
         }
         WM_ERASEBKGND => return LRESULT(1),
-        WM_CLOSE => {
-            let window = WINDOW.with(|window| window.try_borrow_mut().map(|mut all| all.take()));
-            let Ok(window) = window else {
-                // It is in the middle of something, so ask again afterwards.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
-                return LRESULT(0);
-            };
-            // Hidden first, because stopping an export can take a moment.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
-            drop(window);
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-                PostQuitMessage(0);
-            }
-        }
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)

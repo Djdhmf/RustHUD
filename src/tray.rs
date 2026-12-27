@@ -49,18 +49,26 @@ impl Tray {
 
     /// Shows the menu and returns the chosen command. Blocks in a nested message loop.
     pub fn menu(&self, at: POINT, hotkey: &str, autostart: bool) -> Result<Option<Command>> {
-        const ITEMS: [Command; 4] =
-            [Command::Open, Command::OpenSettings, Command::ToggleAutostart, Command::Quit];
+        const ITEMS: [Command; 5] = [
+            Command::OpenWindow,
+            Command::Open,
+            Command::OpenSettings,
+            Command::ToggleAutostart,
+            Command::Quit,
+        ];
         unsafe {
             let menu = CreatePopupMenu()?;
             let checked = if autostart { MF_CHECKED } else { MF_UNCHECKED };
-            let open = HSTRING::from(format!("Open RustHUD\t{hotkey}"));
+            let overlay = HSTRING::from(format!("Show the overlay\t{hotkey}"));
             let built = (|| {
-                AppendMenuW(menu, MF_STRING, 1, &open)?;
-                AppendMenuW(menu, MF_STRING, 2, w!("Settings"))?;
-                AppendMenuW(menu, MF_STRING | checked, 3, w!("Start with Windows"))?;
+                AppendMenuW(menu, MF_STRING, 1, w!("Open RustHUD"))?;
+                // Bold, as what a click on the icon does.
+                SetMenuDefaultItem(menu, 1, 0)?;
+                AppendMenuW(menu, MF_STRING, 2, &overlay)?;
+                AppendMenuW(menu, MF_STRING, 3, w!("Settings"))?;
+                AppendMenuW(menu, MF_STRING | checked, 4, w!("Start with Windows"))?;
                 AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null())?;
-                AppendMenuW(menu, MF_STRING, 4, w!("Quit"))
+                AppendMenuW(menu, MF_STRING, 5, w!("Quit"))
             })();
             // Without foreground status the menu would not close on an outside click.
             let _ = SetForegroundWindow(self.hwnd);

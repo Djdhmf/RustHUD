@@ -60,12 +60,8 @@ pub fn stamp() -> String {
 pub fn save(clip: &Clip, root: &Path, game: &str, stamp: &str) -> io::Result<PathBuf> {
     let folder = root.join(folder_name(game));
     fs::create_dir_all(&folder)?;
-    let name = |number: u32| match number {
-        1 => format!("{stamp}.mp4"),
-        _ => format!("{stamp} ({number}).mp4"),
-    };
     for number in 1..1000 {
-        let path = folder.join(name(number));
+        let path = folder.join(numbered(stamp, number, ".mp4"));
         let part = path.with_extension("part");
         let file = match fs::OpenOptions::new().write(true).create_new(true).open(&part) {
             Ok(_) if path.exists() => {
@@ -87,8 +83,15 @@ pub fn save(clip: &Clip, root: &Path, game: &str, stamp: &str) -> io::Result<Pat
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
+/// The end of a long recording's name while it is still being written.
+pub(super) const UNFINISHED: &str = ".recording.mp4";
+
+pub(super) fn numbered(stamp: &str, number: u32, end: &str) -> String {
+    if number == 1 { format!("{stamp}{end}") } else { format!("{stamp} ({number}){end}") }
+}
+
 /// A game's name with everything removed that Windows does not allow in a folder name.
-fn folder_name(game: &str) -> String {
+pub(super) fn folder_name(game: &str) -> String {
     let allowed = |c: &char| !c.is_control() && !r#"<>:"/\|?*"#.contains(*c);
     let name: String = game.chars().filter(allowed).take(80).collect();
     let name = name.trim_matches([' ', '.']);
@@ -99,14 +102,20 @@ fn folder_name(game: &str) -> String {
     if name.is_empty() || reserved { "Game".into() } else { name.into() }
 }
 
+/// Every finished clip and video in the folders of the games.
+pub fn files(root: &Path) -> impl Iterator<Item = (PathBuf, fs::Metadata)> {
+    let entries = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten();
+    entries(root)
+        .flat_map(move |game| entries(&game.path()))
+        .filter(|file| file.path().extension().is_some_and(|kind| kind == "mp4"))
+        .filter(|file| !file.file_name().to_string_lossy().ends_with(UNFINISHED))
+        .filter_map(|file| Some((file.path(), file.metadata().ok()?)))
+}
+
 /// The newest clips, newest first.
 pub fn recent(root: &Path, count: usize) -> Vec<PathBuf> {
-    let entries = |path: &Path| fs::read_dir(path).into_iter().flatten().flatten();
-    let mut clips: Vec<_> = entries(root)
-        .flat_map(|game| entries(&game.path()).collect::<Vec<_>>())
-        .filter(|file| file.path().extension().is_some_and(|kind| kind == "mp4"))
-        .filter_map(|file| Some((file.metadata().ok()?.modified().ok()?, file.path())))
-        .collect();
+    let found = files(root).filter_map(|(path, data)| Some((data.modified().ok()?, path)));
+    let mut clips: Vec<_> = found.collect();
     clips.sort_by(|a, b| b.cmp(a));
     clips.into_iter().take(count).map(|(_, path)| path).collect()
 }

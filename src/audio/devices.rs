@@ -83,6 +83,8 @@ pub fn set_defaults(ids: [&str; 3]) -> Result<()> {
         let policy = IUnknown::from_raw(raw);
         let table = *policy.as_raw().cast::<*const *const core::ffi::c_void>();
         let set: SetDefaultEndpoint = std::mem::transmute(*table.add(SET_DEFAULT_ENDPOINT));
+        // The only place that ever switches the output, so the log can tell whether it was us.
+        tracing::info!(?ids, "switching the default output");
         for (id, role) in ids.into_iter().zip(ROLES) {
             let id = HSTRING::from(id);
             set(policy.as_raw(), PCWSTR(id.as_ptr()), role).ok()?;

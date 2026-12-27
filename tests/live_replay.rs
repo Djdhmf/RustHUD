@@ -6,7 +6,10 @@ mod common;
 
 use common::{Game, flash_times};
 use rusthud::replay::{
-    SECOND, mp4, now,
+    SECOND, film,
+    movie::Movie,
+    mp4, now,
+    quality::Quality,
     recorder::{Options, Recorder},
     ring::{Clip, Track},
     sound::Capture,
@@ -87,8 +90,13 @@ fn seconds(clip: &Clip) -> f64 {
 fn live_picture_and_sound_stay_together_across_a_pause() {
     let dir = tempfile::tempdir().unwrap();
     let game = Game::start_flashing();
-    let options =
-        Options { window: game.hwnd, pid: game.pid, length: 30 * SECOND, microphone: true };
+    let options = Options {
+        window: game.hwnd,
+        pid: game.pid,
+        length: 30 * SECOND,
+        microphone: true,
+        clips: Some(Quality::P2160),
+    };
     let recorder = Recorder::start(options, || panic!("recording failed"));
     sleep(Duration::from_millis(5000));
     recorder.pause();
@@ -138,8 +146,13 @@ fn live_starting_and_stopping_often_is_safe() {
     let (start, mut stops, mut empty) = (Instant::now(), 0, 0);
     // The stand-in closes by itself after 40 seconds.
     while start.elapsed() < Duration::from_secs(30) {
-        let options =
-            Options { window: game.hwnd, pid: game.pid, length: SECOND, microphone: false };
+        let options = Options {
+            window: game.hwnd,
+            pid: game.pid,
+            length: SECOND,
+            microphone: false,
+            clips: Some(Quality::P2160),
+        };
         let recorder = Recorder::start(options, || panic!("recording failed"));
         let begun = Instant::now();
         let has_enough = || recorder.clip().is_some_and(|clip| clip.pictures.len() > 5);
@@ -196,8 +209,13 @@ fn live_sound_is_stamped_with_the_right_time() {
 #[ignore = "shows a flashing window for some seconds"]
 fn live_nothing_is_recorded_unless_the_game_covers_the_screen() {
     let game = Game::start_flashing();
-    let options =
-        Options { window: game.hwnd, pid: game.pid, length: 30 * SECOND, microphone: false };
+    let options = Options {
+        window: game.hwnd,
+        pid: game.pid,
+        length: 30 * SECOND,
+        microphone: false,
+        clips: Some(Quality::P2160),
+    };
     let recorder = Recorder::start(options, || panic!("recording failed"));
     sleep(Duration::from_millis(2500));
     let count = || recorder.clip().map_or(0, |clip| clip.pictures.len());
@@ -220,4 +238,83 @@ fn live_nothing_is_recorded_unless_the_game_covers_the_screen() {
     assert!(change("fullscreen again", SW_SHOWNOACTIVATE, false) > 40);
     assert_eq!(change("minimized", SW_MINIMIZE, false), 0);
     assert_eq!(change("hidden", SW_HIDE, false), 0);
+}
+
+fn gaps(times: impl Iterator<Item = i64>) -> i64 {
+    let times: Vec<i64> = times.collect();
+    times.windows(2).map(|pair| (pair[1] - pair[0]) / 10_000).max().unwrap_or(0)
+}
+
+/// A long recording starts and ends in the middle of replay, at the same size and at another one,
+/// and with replay off. Clips must not notice.
+#[test]
+#[ignore = "shows a flashing window with quiet beeps for about half a minute"]
+fn live_a_long_recording_runs_beside_clips() {
+    let dir = tempfile::tempdir().unwrap();
+    let game = Game::start_flashing();
+    let cases = [
+        (Some(Quality::P2160), Quality::P2160),
+        (Some(Quality::P2160), Quality::P1080),
+        (Some(Quality::P720), Quality::P1440),
+        (None, Quality::P1080),
+    ];
+    for (clips, quality) in cases {
+        let (window, pid) = (game.hwnd, game.pid);
+        let options = Options { window, pid, length: 30 * SECOND, microphone: false, clips };
+        let recorder = Recorder::start(options, || panic!("recording failed"));
+        sleep(Duration::from_millis(1500));
+        let (tell, told) = std::sync::mpsc::channel();
+        let options = film::Options { root: dir.path().into(), game: "Stand-in".into(), quality };
+        let (progress, thread) = recorder.start_film(options, move |done| tell.send(done).unwrap());
+        sleep(Duration::from_millis(1500));
+        recorder.pause();
+        sleep(Duration::from_millis(700));
+        recorder.resume();
+        sleep(Duration::from_millis(2500));
+        assert!(progress.length() > SECOND && progress.bytes() > 10_000);
+        recorder.stop_film();
+        let stopped = Instant::now();
+        let done = told.recv_timeout(Duration::from_secs(5)).unwrap();
+        let took = stopped.elapsed();
+        thread.join().unwrap();
+        sleep(Duration::from_millis(700));
+
+        assert!(done.fault.is_none(), "{:?}", done.fault);
+        assert_eq!(done.files.len(), 1);
+        let movie = Movie::open(&done.files[0]).unwrap();
+        let film_gap = gaps(movie.pictures.iter().map(|picture| picture.time));
+        let length = done.length as f64 / SECOND as f64;
+        println!(
+            "clips {clips:?}, film {quality:?}: {}x{} {:?}, {length:.2} s, {} pictures, longest gap \
+             {film_gap} ms, closed after {took:?}",
+            movie.format.width,
+            movie.format.height,
+            movie.format.codec,
+            movie.pictures.len(),
+        );
+        assert!((3.4..4.3).contains(&length), "4 s without the pause");
+        assert!(movie.pictures.len() as f64 > length * 57.0, "pictures were dropped");
+        let short = movie.format.width.min(movie.format.height);
+        assert!(short <= [720, 1080, 1440, 2160][quality as usize]);
+        let (seen, heard) = (flashes(&done.files[0]), beeps(&done.files[0], 1));
+        println!("  flashes {seen:?}, beeps {heard:?}");
+        // The pause may cut a beep off, and so may both ends.
+        let whole = |at: &&i64| {
+            (700..length as i64 * 1000 - 300).contains(*at) && !(1000..1900).contains(*at)
+        };
+        for flash in seen.iter().filter(whole) {
+            let offset = heard.iter().map(|beep| beep - flash).min_by_key(|v| v.abs()).unwrap();
+            assert!((15..130).contains(&offset), "beep {offset} ms after its flash at {flash}");
+        }
+        match (clips, recorder.clip()) {
+            (None, clip) => assert!(clip.is_none(), "nothing is kept for clips"),
+            (Some(_), clip) => {
+                let clip = clip.unwrap();
+                let gap = gaps(clip.pictures.iter().map(|picture| picture.time));
+                println!("  clip: {:.2} s, longest gap {gap} ms", seconds(&clip));
+                assert!(seconds(&clip) > 5.5, "the clip started over");
+                save(&clip, dir.path());
+            }
+        }
+    }
 }

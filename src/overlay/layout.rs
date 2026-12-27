@@ -11,8 +11,14 @@ pub enum ControlId {
     ReplayOn,
     /// A choice from `LENGTHS`.
     ReplayLength(u8),
+    /// A choice from `Quality::ALL`, for clips.
+    ReplayQuality(u8),
     ReplayMic,
     ReplaySave,
+    /// Starts or stops a long recording.
+    Film,
+    /// A choice from `Quality::ALL`, for long recordings.
+    FilmQuality(u8),
     /// A recent clip.
     ReplayClip(u8),
     /// A choice from `HDR_CHOICES`.
@@ -23,10 +29,7 @@ pub enum ControlId {
     ProfileOutput(u8),
     /// A choice from `POWER_CHOICES`.
     ProfilePower(u8),
-    /// Flips the output, from the quick bar.
-    QuickFlip,
-    /// Flips the output, from the mixer.
-    Flip,
+    /// Opens the list of outputs. One click never switches the output by itself.
     OutputList,
     Output(u8),
     /// A volume slider, by mixer row. `MASTER` is the whole output.
@@ -42,9 +45,19 @@ pub enum ControlId {
     OpenKey,
     /// Changes the hotkey that saves a clip.
     SaveKey,
+    /// Changes the hotkey that starts and stops a long recording.
+    RecordKey,
     /// Chooses where clips go.
     ClipFolder,
-    /// Ends the welcome card.
+    /// Whether new versions are installed by themselves.
+    AutoUpdate,
+    /// Looks for a new version, or restarts into one that is ready.
+    Update,
+    /// Installs the program, from the settings.
+    Install,
+    /// Whether the end of the welcome page installs it.
+    InstallToo,
+    /// Ends the welcome page.
     Done,
     /// The whole notification.
     Toast,
@@ -84,20 +97,25 @@ const TOAST_HEIGHT: f32 = 80.0;
 const ROW: f32 = 56.0;
 const TITLE_HEIGHT: f32 = 56.0;
 const SETTING: f32 = 48.0;
-const SETTINGS_HEIGHT: f32 = TITLE_HEIGHT + 7.0 * SETTING + space::SM;
+const SETTINGS_HEIGHT: f32 = TITLE_HEIGHT + 11.0 * SETTING + space::SM;
 
 pub const TITLE_ROW: RectDip = row(0.0, TITLE_HEIGHT);
-pub const ACCENT_ROW: RectDip = setting(3);
+pub const ACCENT_ROW: RectDip = setting(4);
+pub const UPDATE_ROW: RectDip = setting(9);
+pub const INSTALL_ROW: RectDip = setting(10);
 
 const fn setting(index: u8) -> RectDip {
     row(TITLE_HEIGHT + index as f32 * SETTING, SETTING)
 }
 
-/// The welcome card is as high as the settings, because both use the same window.
 pub const WELCOME_TITLE: RectDip = row(0.0, 88.0);
-const WELCOME_ROW: f32 = 60.0;
-const WELCOME_FOOT: f32 = WELCOME_TITLE.h + 4.0 * WELCOME_ROW;
-pub const WELCOME_NOTE: RectDip = row(WELCOME_FOOT, SETTINGS_HEIGHT - WELCOME_FOOT);
+const WELCOME_ROW: f32 = 68.0;
+const WELCOME_FOOT: f32 = 72.0;
+
+/// The last row, which depends on how many come before it.
+pub fn welcome_note(height: f32) -> RectDip {
+    row(height - WELCOME_FOOT, WELCOME_FOOT)
+}
 
 pub const PROFILE_HDR_ROW: RectDip = row(TITLE_HEIGHT, ROW);
 pub const PROFILE_SOUND_ROW: RectDip = row(TITLE_HEIGHT + ROW, ROW);
@@ -112,9 +130,14 @@ pub const GAME_CHROME: f32 = 2.0 * space::MD + 20.0 + space::SM + 16.0;
 
 pub const REPLAY_ON_ROW: RectDip = row(space::SM, ROW);
 pub const REPLAY_LENGTH_ROW: RectDip = row(REPLAY_ON_ROW.y + ROW, ROW);
-pub const REPLAY_MIC_ROW: RectDip = row(REPLAY_ON_ROW.y + 2.0 * ROW, ROW);
+pub const REPLAY_QUALITY_ROW: RectDip = row(REPLAY_ON_ROW.y + 2.0 * ROW, ROW);
 pub const REPLAY_SAVE_ROW: RectDip = row(REPLAY_ON_ROW.y + 3.0 * ROW, ROW);
-const REPLAY_CLIPS_TOP: f32 = REPLAY_ON_ROW.y + 4.0 * ROW + space::XS;
+/// Long recordings, between two lines.
+pub const FILM_ROW: RectDip = row(REPLAY_SAVE_ROW.y + ROW + space::SM, ROW);
+pub const FILM_QUALITY_ROW: RectDip = row(FILM_ROW.y + ROW, ROW);
+/// For clips and long recordings alike.
+pub const REPLAY_MIC_ROW: RectDip = row(FILM_QUALITY_ROW.y + ROW + space::SM, ROW);
+pub const REPLAY_CLIPS_TOP: f32 = REPLAY_MIC_ROW.y + ROW + space::XS;
 /// A clip's picture, and the line of text under it.
 pub const CLIP: (f32, f32) = (167.0, 94.0);
 pub const CLIP_TEXT: f32 = 20.0;
@@ -152,7 +175,6 @@ pub struct Bar {
     /// Width of the game's name, when there is a game.
     pub game_w: Option<f32>,
     pub hdr: bool,
-    pub can_flip: bool,
 }
 
 pub fn quick_bar(work: RectPx, dpi: u32, bar: Bar) -> PanelLayout {
@@ -168,9 +190,6 @@ pub fn quick_bar(work: RectPx, dpi: u32, bar: Bar) -> PanelLayout {
         (ControlId::Settings, button(2.0)),
         (ControlId::Close, button(1.0)),
     ];
-    if bar.can_flip {
-        controls.insert(0, (ControlId::QuickFlip, button(4.0)));
-    }
     const PILL: f32 = 32.0;
     let pill = |x, w| RectDip { x, y: (BAR_HEIGHT - PILL) / 2.0, w, h: PILL };
     if bar.hdr {
@@ -217,18 +236,12 @@ pub fn mixer(
     list: MixerList,
     scroll: usize,
     has_output: bool,
-    can_flip: bool,
 ) -> PanelLayout {
     let shown = list.len().clamp(1, VISIBLE_ROWS);
     let height = LIST_TOP + shown as f32 * MIXER_ROW + space::SM;
     let mut controls = vec![];
     if has_output {
-        let split = OUTPUT_ROW.w - BUTTON - space::XS;
-        if can_flip {
-            controls.push((ControlId::Flip, RectDip { w: split, ..OUTPUT_ROW }));
-        }
-        let x = OUTPUT_ROW.x + split + space::XS;
-        controls.push((ControlId::OutputList, RectDip { x, w: BUTTON, ..OUTPUT_ROW }));
+        controls.push((ControlId::OutputList, OUTPUT_ROW));
         controls.extend(row_controls(MASTER, MASTER_ROW));
         for slot in 0..shown.min(list.len()) {
             let line = row(LIST_TOP + slot as f32 * MIXER_ROW, MIXER_ROW);
@@ -268,7 +281,8 @@ pub fn slider_value(volume: RectDip, x: f32) -> f32 {
     ((x - track.x) / track.w).clamp(0.0, 1.0)
 }
 
-pub fn settings(work: RectPx, dpi: u32) -> PanelLayout {
+/// `can_install` is false for a copy that is installed already.
+pub fn settings(work: RectPx, dpi: u32, can_install: bool) -> PanelLayout {
     let count = ACCENTS.len();
     let right = ACCENT_ROW.x + ACCENT_ROW.w - space::SM;
     let mut controls: Vec<_> = (0..count)
@@ -279,28 +293,39 @@ pub fn settings(work: RectPx, dpi: u32) -> PanelLayout {
         })
         .collect();
     controls.extend([
-        (ControlId::Autostart, setting(4)),
-        (ControlId::WinG, setting(5)),
-        (ControlId::Controller, setting(6)),
+        (ControlId::Autostart, setting(5)),
+        (ControlId::WinG, setting(6)),
+        (ControlId::Controller, setting(7)),
+        (ControlId::AutoUpdate, setting(8)),
+        (ControlId::Update, choice_area(UPDATE_ROW, KEY_BUTTON)),
     ]);
-    let buttons = [ControlId::OpenKey, ControlId::SaveKey, ControlId::ClipFolder];
+    if can_install {
+        controls.push((ControlId::Install, choice_area(INSTALL_ROW, KEY_BUTTON)));
+    }
+    use ControlId::*;
+    let buttons = [OpenKey, SaveKey, RecordKey, ClipFolder];
     for (index, id) in buttons.into_iter().enumerate() {
         controls.insert(index, (id, choice_area(setting(index as u8), KEY_BUTTON)));
     }
     panel(work, dpi, MARGIN + BAR_HEIGHT + GAP, SETTINGS_HEIGHT, controls)
 }
 
-/// The card shown on the first start, in place of the settings.
-pub fn welcome(work: RectPx, dpi: u32) -> PanelLayout {
-    let line = |index: u8| row(WELCOME_TITLE.h + index as f32 * WELCOME_ROW, WELCOME_ROW);
-    let controls = vec![
-        (ControlId::OpenKey, choice_area(line(0), KEY_BUTTON)),
-        (ControlId::ClipFolder, choice_area(line(1), KEY_BUTTON)),
-        (ControlId::Autostart, line(2)),
-        (ControlId::ReplayOn, line(3)),
-        (ControlId::Done, choice_area(WELCOME_NOTE, SAVE_BUTTON)),
-    ];
-    panel(work, dpi, MARGIN + BAR_HEIGHT + GAP, SETTINGS_HEIGHT, controls)
+/// The page shown on the first start.
+pub fn welcome(work: RectPx, dpi: u32, can_install: bool) -> PanelLayout {
+    use ControlId::*;
+    let install = can_install.then_some(InstallToo);
+    let rows = install.into_iter().chain([Autostart, ReplayOn, OpenKey, ClipFolder]);
+    let mut y = WELCOME_TITLE.h;
+    let mut controls = vec![];
+    for id in rows {
+        let line = row(y, WELCOME_ROW);
+        let is_button = matches!(id, OpenKey | ClipFolder);
+        controls.push((id, if is_button { choice_area(line, KEY_BUTTON) } else { line }));
+        y += WELCOME_ROW;
+    }
+    let height = y + WELCOME_FOOT;
+    controls.push((Done, choice_area(welcome_note(height), SAVE_BUTTON)));
+    panel(work, dpi, MARGIN, height, controls)
 }
 
 /// The game's profile card. `outputs` is the length of the output list while it is open.
@@ -330,14 +355,20 @@ pub fn profile(work: RectPx, dpi: u32, hdr: bool, outputs: Option<usize>) -> Pan
     panel(work, dpi, MARGIN + BAR_HEIGHT + GAP, height + space::SM, controls)
 }
 
-/// The replay card. Saving needs something recorded, and `clips` is how many recent ones there are.
-pub fn replay(work: RectPx, dpi: u32, can_save: bool, clips: usize) -> PanelLayout {
+/// The replay card. Saving needs something recorded, a long recording needs a game, and `clips` is
+/// how many recent ones there are.
+pub fn replay(work: RectPx, dpi: u32, can_save: bool, can_film: bool, clips: usize) -> PanelLayout {
     let mut controls = vec![(ControlId::ReplayOn, REPLAY_ON_ROW)];
     controls.extend(choices(REPLAY_LENGTH_ROW, [72.0; 3], ControlId::ReplayLength));
-    controls.push((ControlId::ReplayMic, REPLAY_MIC_ROW));
+    controls.extend(choices(REPLAY_QUALITY_ROW, QUALITIES, ControlId::ReplayQuality));
     if can_save {
         controls.push((ControlId::ReplaySave, choice_area(REPLAY_SAVE_ROW, SAVE_BUTTON)));
     }
+    if can_film {
+        controls.push((ControlId::Film, choice_area(FILM_ROW, SAVE_BUTTON)));
+    }
+    controls.extend(choices(FILM_QUALITY_ROW, QUALITIES, ControlId::FilmQuality));
+    controls.push((ControlId::ReplayMic, REPLAY_MIC_ROW));
     controls.extend((0..clips.min(RECENT_CLIPS)).map(|i| {
         let x = space::LG + i as f32 * (CLIP.0 + 13.5);
         let rect = RectDip { x, y: REPLAY_CLIPS_TOP, w: CLIP.0, h: CLIP.1 + CLIP_TEXT };
@@ -346,7 +377,16 @@ pub fn replay(work: RectPx, dpi: u32, can_save: bool, clips: usize) -> PanelLayo
     panel(work, dpi, MARGIN + BAR_HEIGHT + GAP, REPLAY_HEIGHT, controls)
 }
 
+/// The same card without the recent clips, for the window, which has a gallery.
+pub fn recording(work: RectPx, dpi: u32, can_save: bool, can_film: bool) -> PanelLayout {
+    let mut layout = replay(work, dpi, can_save, can_film, 0);
+    layout.bounds.h = (REPLAY_CLIPS_TOP * layout.dpi as f32 / 96.0) as i32;
+    layout
+}
+
 pub const SAVE_BUTTON: f32 = 120.0;
+/// The widths of the choices from `Quality::ALL`.
+pub const QUALITIES: [f32; 4] = [64.0; 4];
 pub const KEY_BUTTON: f32 = 160.0;
 const SOUND_BUTTON: f32 = 288.0;
 
@@ -414,17 +454,19 @@ mod tests {
     const WORK: RectPx = RectPx { x: 0, y: 0, w: 2560, h: 1600 };
     const IDS: [u32; 7] = [1, 2, 3, 4, 5, 6, 7];
 
-    const BAR: Bar = Bar { clock_w: 90.0, game_w: Some(900.0), hdr: true, can_flip: true };
+    const BAR: Bar = Bar { clock_w: 90.0, game_w: Some(900.0), hdr: true };
 
     fn mixer_at(work: RectPx, dpi: u32) -> PanelLayout {
-        mixer(work, dpi, MixerList::Apps(&IDS), 2, true, true)
+        mixer(work, dpi, MixerList::Apps(&IDS), 2, true)
     }
 
     fn every_panel(dpi: u32) -> Vec<PanelLayout> {
         let list = |count| profile(WORK, dpi, true, Some(count));
-        let mut all = vec![quick_bar(WORK, dpi, BAR), settings(WORK, dpi), mixer_at(WORK, dpi)];
+        let mut all = vec![quick_bar(WORK, dpi, BAR), mixer_at(WORK, dpi)];
+        all.extend([true, false].map(|new| settings(WORK, dpi, new)));
+        all.extend([true, false].map(|new| welcome(WORK, dpi, new)));
         all.extend([profile(WORK, dpi, true, None), list(1), list(6), list(40)]);
-        all.extend([replay(WORK, dpi, true, 9), welcome(WORK, dpi)]);
+        all.extend([replay(WORK, dpi, true, true, 9), recording(WORK, dpi, true, true)]);
         all
     }
 
@@ -454,10 +496,10 @@ mod tests {
         ];
         for work in monitors {
             for dpi in [96, 144, 192] {
-                let (bar, settings) = (quick_bar(work, dpi, BAR), settings(work, dpi));
+                let (bar, settings) = (quick_bar(work, dpi, BAR), settings(work, dpi, true));
                 let mixer = mixer_at(work, dpi).bounds;
                 let game = profile(work, dpi, true, Some(40)).bounds;
-                let clips = replay(work, dpi, true, 3).bounds;
+                let clips = replay(work, dpi, true, true, 3).bounds;
                 let toast = toast(work, dpi).bounds;
                 for b in [bar.bounds, settings.bounds, mixer, game, clips, toast] {
                     assert!(b.x >= work.x && b.x + b.w <= work.x + work.w, "{work:?} {dpi} {b:?}");
@@ -470,13 +512,8 @@ mod tests {
     }
 
     #[test]
-    fn welcome_and_settings_share_a_window_without_resizing_it() {
-        assert_eq!(welcome(WORK, 144).bounds, settings(WORK, 144).bounds);
-    }
-
-    #[test]
     fn full_scale_is_used_when_there_is_room() {
-        assert_eq!(settings(WORK, 144).dpi, 144);
+        assert_eq!(settings(WORK, 144, true).dpi, 144);
     }
 
     #[test]
@@ -508,7 +545,7 @@ mod tests {
     #[test]
     fn hit_returns_none_in_gaps() {
         assert_eq!(quick_bar(WORK, 96, BAR).hit(1.0, 1.0), None);
-        assert_eq!(settings(WORK, 96).hit(1.0, 1.0), None);
+        assert_eq!(settings(WORK, 96, true).hit(1.0, 1.0), None);
     }
 
     #[test]
@@ -530,6 +567,6 @@ mod tests {
             .filter_map(|(id, _)| if let ControlId::Volume(id) = id { Some(*id) } else { None })
             .collect();
         assert_eq!(shown, [MASTER, 3, 4, 5, 6, 7]);
-        assert!(mixer(WORK, 96, MixerList::Apps(&[]), 0, false, false).controls.is_empty());
+        assert!(mixer(WORK, 96, MixerList::Apps(&[]), 0, false).controls.is_empty());
     }
 }

@@ -3,24 +3,31 @@
 use super::{
     RectDip,
     layout::{
-        self, ACCENT_ROW, ACCENTS, Bar, CLIP, CLIP_TEXT, ControlId, GAME_CHROME, HDR_CHOICES,
-        LENGTHS, LIST_TOP, MASTER, MASTER_ROW, MIXER_ROW, MixerList, OUTPUT_ROW, POWER_CHOICES,
-        PROFILE_HDR_ROW, PROFILE_LIST_SOUND_ROW, PROFILE_POWER_ROW, PROFILE_SOUND_ROW, PanelLayout,
-        REPLAY_LENGTH_ROW, REPLAY_MIC_ROW, REPLAY_ON_ROW, REPLAY_SAVE_ROW, SAVE_BUTTON, TITLE_ROW,
-        VISIBLE_ROWS, WELCOME_NOTE, WELCOME_TITLE,
+        self, ACCENT_ROW, ACCENTS, Bar, CLIP, CLIP_TEXT, ControlId, FILM_QUALITY_ROW, FILM_ROW,
+        GAME_CHROME, HDR_CHOICES, INSTALL_ROW, LENGTHS, LIST_TOP, MASTER, MASTER_ROW, MIXER_ROW,
+        MixerList, OUTPUT_ROW, POWER_CHOICES, PROFILE_HDR_ROW, PROFILE_LIST_SOUND_ROW,
+        PROFILE_POWER_ROW, PROFILE_SOUND_ROW, PanelLayout, QUALITIES, REPLAY_CLIPS_TOP,
+        REPLAY_LENGTH_ROW, REPLAY_MIC_ROW, REPLAY_ON_ROW, REPLAY_QUALITY_ROW, REPLAY_SAVE_ROW,
+        SAVE_BUTTON, TITLE_ROW, UPDATE_ROW, VISIBLE_ROWS, WELCOME_TITLE,
     },
     renderer::{Align, Canvas, Renderer, TextStyle},
     theme::{CONTROL_RADIUS, Color, PANEL_RADIUS, space},
     toast::Toast,
 };
-use crate::{audio::model::Row, config::parse_hex, replay::clips::Pixels};
+use crate::{
+    audio::model::Row,
+    config::parse_hex,
+    replay::{
+        clips::Pixels,
+        quality::{Quality, gigabytes_per_hour},
+    },
+};
 use std::sync::Arc;
 
 const ICON_SETTINGS: char = '\u{E713}';
 const ICON_CLOSE: char = '\u{E8BB}';
 const ICON_GAME: char = '\u{E7FC}';
 const ICON_WARNING: char = '\u{E7BA}';
-const ICON_HEADPHONES: char = '\u{E7F6}';
 const ICON_SPEAKER: char = '\u{E7F5}';
 const ICON_VOLUME: char = '\u{E767}';
 const ICON_MUTED: char = '\u{E74F}';
@@ -38,27 +45,43 @@ pub struct View {
     /// Whether HDR is on, or `None` when this display has no HDR.
     pub hdr: Option<bool>,
     pub replay: ReplayView,
-    /// Whether the welcome card takes the place of the settings.
-    pub welcome: bool,
     pub open_key: KeyView,
     pub save_key: KeyView,
+    pub record_key: KeyView,
+    /// Whether keys belong to the choice of a hotkey, until the last one is let go.
+    pub choosing_key: bool,
     /// Where clips go.
     pub folder: String,
     pub accent: String,
     pub autostart: bool,
     pub win_g: bool,
     pub controller: bool,
+    pub update: UpdateView,
+    /// Whether this copy is not the installed one.
+    pub can_install: bool,
+    /// Whether the end of the welcome page installs it.
+    pub install: bool,
+}
+
+/// What is known about new versions.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct UpdateView {
+    pub automatic: bool,
+    /// The running version.
+    pub title: String,
+    pub note: String,
+    /// What the button does, or `None` while it is busy.
+    pub button: Option<&'static str>,
 }
 
 impl View {
     /// What the quick bar has to make room for.
-    pub fn bar(&self, renderer: &Renderer, can_flip: bool) -> Bar {
+    pub fn bar(&self, renderer: &Renderer) -> Bar {
         let width = |text: &str, style| renderer.measure_text(text, style).ceil() + 1.0;
         Bar {
             clock_w: width(&self.clock, TextStyle::Title),
             game_w: self.game.as_ref().map(|game| width(&game.name, TextStyle::Body)),
             hdr: self.hdr.is_some(),
-            can_flip,
         }
     }
 }
@@ -84,6 +107,16 @@ pub struct ReplayView {
     pub seconds: u32,
     pub microphone: bool,
     pub save_hotkey: String,
+    pub clip_quality: Quality,
+    pub video_quality: Quality,
+    /// The size of the display that is recorded.
+    pub display: (u32, u32),
+    /// What the long recording is doing, in words, and whether that is a problem.
+    pub film: String,
+    pub film_problem: bool,
+    pub filming: bool,
+    /// Whether a long recording can be started or stopped.
+    pub can_film: bool,
     pub clips: Vec<ClipView>,
 }
 
@@ -116,7 +149,6 @@ impl GameView {
 pub struct MixerView {
     /// The current output's name, or `None` when there is no output.
     pub output: Option<String>,
-    pub can_flip: bool,
     pub master: Row,
     pub rows: Vec<Row>,
     /// Names of all outputs and which one is current, while the list is open.
@@ -196,11 +228,12 @@ pub fn quick_bar(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interact
             c.fill_round(*rect, CONTROL_RADIUS, fill);
         }
         match id {
-            ControlId::QuickFlip => c.icon(ICON_HEADPHONES, *rect, c.theme.text),
             ControlId::Settings => c.icon(ICON_SETTINGS, *rect, c.theme.text),
             ControlId::Replay => {
-                c.icon(ICON_VIDEO, *rect, c.theme.text);
-                if view.replay.recording {
+                // A long recording uses up the disk, so it is hard to miss.
+                let filming = view.replay.filming;
+                c.icon(ICON_VIDEO, *rect, if filming { c.theme.recording } else { c.theme.text });
+                if view.replay.recording && !filming {
                     let dot = RectDip { x: rect.x + 27.0, y: rect.y + 7.0, w: 7.0, h: 7.0 };
                     c.fill_round(dot, 3.5, c.theme.recording);
                 }
@@ -298,21 +331,39 @@ pub fn replay(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interaction
     let view = &view.replay;
     let inner = |row: RectDip| RectDip { x: row.x + space::SM, w: row.w - space::LG, ..row };
     c.text("Length", inner(REPLAY_LENGTH_ROW), TextStyle::Body, Align::Left, c.theme.text);
+    let beside = |row: RectDip, w: f32| RectDip { w: inner(row).w - w - space::SM, ..inner(row) };
+    let faint = c.theme.text_secondary;
     let save = format!("Press {} in a game, or click here", view.save_hotkey);
-    let room = SAVE_BUTTON - 40.0;
-    let note = RectDip { w: inner(REPLAY_SAVE_ROW).w - room, ..inner(REPLAY_SAVE_ROW) };
-    label(c, note, "Save clip", &save);
-    if !view.can_save {
-        let area = layout::choice_area(REPLAY_SAVE_ROW, SAVE_BUTTON);
-        c.stroke_round(area, CONTROL_RADIUS, 1.0, c.theme.border);
-        c.text("Save", area, TextStyle::Body, Align::Center, c.theme.text_secondary);
+    label_in(c, beside(REPLAY_SAVE_ROW, SAVE_BUTTON), "Save clip", &save, faint);
+    let color = if view.film_problem { c.theme.warning } else { faint };
+    label_in(c, beside(FILM_ROW, SAVE_BUTTON), "Record video", &view.film, color);
+    let size = |quality: Quality| {
+        let (w, h) = quality.size(view.display);
+        (format!("{w} x {h}"), gigabytes_per_hour((w, h)))
+    };
+    let room: f32 = QUALITIES.iter().sum();
+    let (note, _) = size(view.clip_quality);
+    label_in(c, beside(REPLAY_QUALITY_ROW, room), "Clip quality", &note, faint);
+    let (note, hourly) = size(view.video_quality);
+    let note = format!("{note}, up to {hourly:.0} GB an hour");
+    label_in(c, beside(FILM_QUALITY_ROW, room), "Video quality", &note, faint);
+    for row in [FILM_ROW, REPLAY_MIC_ROW] {
+        let line = RectDip { y: row.y - space::SM / 2.0 - 0.5, h: 1.0, ..inner(row) };
+        c.fill_round(line, 0.0, c.theme.border);
     }
-    if view.clips.is_empty() {
-        let area = layout.area();
-        let y = REPLAY_SAVE_ROW.y + REPLAY_SAVE_ROW.h;
-        let rest = RectDip { x: 0.0, y, w: area.w, h: area.h - y };
-        let color = c.theme.text_secondary;
-        c.text("Saved clips appear here", rest, TextStyle::Body, Align::Center, color);
+    for (row, text, can) in
+        [(REPLAY_SAVE_ROW, "Save", view.can_save), (FILM_ROW, "Start", view.can_film)]
+    {
+        if !can {
+            let area = layout::choice_area(row, SAVE_BUTTON);
+            c.stroke_round(area, CONTROL_RADIUS, 1.0, c.theme.border);
+            c.text(text, area, TextStyle::Body, Align::Center, faint);
+        }
+    }
+    let area = layout.area();
+    if view.clips.is_empty() && area.h > REPLAY_CLIPS_TOP {
+        let rest = RectDip { x: 0.0, y: REPLAY_CLIPS_TOP, w: area.w, h: area.h - REPLAY_CLIPS_TOP };
+        c.text("Clips and videos appear here", rest, TextStyle::Body, Align::Center, faint);
     }
 
     for (id, rect) in &layout.controls {
@@ -325,7 +376,7 @@ pub fn replay(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interaction
                 let (row, title, note, on) = if *id == ControlId::ReplayOn {
                     (REPLAY_ON_ROW, "Instant replay", view.status.as_str(), view.on)
                 } else {
-                    let note = "Adds your microphone as its own track";
+                    let note = "As a track of its own, in clips and videos";
                     (REPLAY_MIC_ROW, "Record microphone", note, view.microphone)
                 };
                 label(c, inner(row), title, note);
@@ -338,6 +389,18 @@ pub fn replay(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interaction
             ControlId::ReplaySave => {
                 accent_button(c, "Save", *rect, fill);
             }
+            ControlId::ReplayQuality(i) | ControlId::FilmQuality(i) => {
+                let quality = Quality::ALL[*i as usize];
+                let is_clip = matches!(id, ControlId::ReplayQuality(_));
+                let now = if is_clip { view.clip_quality } else { view.video_quality };
+                choice(c, quality.name(), *rect, quality == now, fill);
+            }
+            ControlId::Film if view.filming => {
+                c.fill_round(*rect, CONTROL_RADIUS, fill.unwrap_or(c.theme.control));
+                c.stroke_round(*rect, CONTROL_RADIUS, 1.0, c.theme.recording);
+                c.text("Stop", *rect, TextStyle::Strong, Align::Center, c.theme.text);
+            }
+            ControlId::Film => accent_button(c, "Start", *rect, fill),
             ControlId::ReplayClip(i) => {
                 let Some(clip) = view.clips.get(*i as usize) else { continue };
                 clip_button(c, clip, *rect, fill);
@@ -365,7 +428,7 @@ fn clip_button(c: &Canvas, clip: &ClipView, rect: RectDip, fill: Option<Color>) 
 }
 
 /// One of several adjoining choices.
-fn choice(c: &Canvas, text: &str, rect: RectDip, chosen: bool, fill: Option<Color>) {
+pub fn choice(c: &Canvas, text: &str, rect: RectDip, chosen: bool, fill: Option<Color>) {
     let color = if chosen { c.theme.on_accent } else { c.theme.text };
     let shape = RectDip { x: rect.x + 1.0, w: rect.w - 2.0, ..rect };
     let fill = if chosen { c.theme.accent } else { fill.unwrap_or(c.theme.control) };
@@ -391,6 +454,10 @@ pub fn settings(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interacti
 
     let accent = inner(ACCENT_ROW);
     c.text("Accent color", accent, TextStyle::Body, Align::Left, c.theme.text);
+    if !view.can_install {
+        let note = "Remove it in Windows' list of installed apps";
+        label(c, inner(INSTALL_ROW), "Installed", note);
+    }
 
     for (id, rect) in &layout.controls {
         let (title, note, on) = match id {
@@ -398,10 +465,30 @@ pub fn settings(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interacti
                 swatch(c, *index, *rect, view, state);
                 continue;
             }
-            ControlId::OpenKey | ControlId::SaveKey | ControlId::ClipFolder => {
+            ControlId::OpenKey
+            | ControlId::SaveKey
+            | ControlId::RecordKey
+            | ControlId::ClipFolder => {
                 button_row(c, *id, *rect, view, state);
                 continue;
             }
+            ControlId::Update => {
+                let update = &view.update;
+                let button = update.button.unwrap_or("Please wait");
+                let texts = [update.title.as_str(), update.note.as_str(), button];
+                action_row(c, *id, UPDATE_ROW, *rect, texts, state);
+                continue;
+            }
+            ControlId::Install => {
+                let note = "With icons on the desktop and in the Start menu";
+                action_row(c, *id, INSTALL_ROW, *rect, ["Install RustHUD", note, "Install"], state);
+                continue;
+            }
+            ControlId::AutoUpdate => (
+                "Update automatically",
+                "Asks GitHub once a day. Installs when no game is running",
+                view.update.automatic,
+            ),
             ControlId::Autostart => ("Start with Windows", "Opens in the tray", view.autostart),
             ControlId::WinG => (
                 "Use Win+G",
@@ -434,9 +521,9 @@ pub fn welcome(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interactio
     let color = c.theme.text_secondary;
     let text = "Volume, HDR, game profiles and replays, on top of your game.";
     c.text(text, note, TextStyle::Body, Align::Left, color);
-    let foot = inner(WELCOME_NOTE);
+    let foot = inner(layout::welcome_note(layout.area().h));
     let foot = RectDip { w: foot.w - SAVE_BUTTON - space::LG, ..foot };
-    let text = "All of this is in the settings too.";
+    let text = "All of this is in the settings too. RustHUD stays in the tray.";
     c.text(text, foot, TextStyle::Caption, Align::Left, color);
 
     for (id, rect) in &layout.controls {
@@ -450,6 +537,9 @@ pub fn welcome(c: &Canvas, layout: &PanelLayout, view: &View, state: &Interactio
                 accent_button(c, "Done", *rect, fill);
                 ring(c, state, *id, *rect, CONTROL_RADIUS);
                 continue;
+            }
+            ControlId::InstallToo => {
+                ("Install RustHUD", "With icons on the desktop and in the Start menu", view.install)
             }
             ControlId::Autostart => ("Start with Windows", "Opens in the tray", view.autostart),
             ControlId::ReplayOn => ("Instant replay", replay.as_str(), view.replay.on),
@@ -473,11 +563,18 @@ fn button_row(c: &Canvas, id: ControlId, rect: RectDip, view: &View, state: &Int
     let x = space::LG;
     let row = RectDip { x, y: rect.y - (LABEL - rect.h) / 2.0, w: rect.x - x, h: LABEL };
     let (title, key, note) = match id {
-        ControlId::OpenKey => ("Open and close", Some(&view.open_key), "Works in any app"),
+        ControlId::OpenKey => {
+            ("Open the overlay", Some(&view.open_key), "Works in any app. Also closes it")
+        }
         ControlId::SaveKey => (
             "Save a clip",
             Some(&view.save_key),
             "With instant replay on. A single F key works too",
+        ),
+        ControlId::RecordKey => (
+            "Record a video",
+            Some(&view.record_key),
+            "Starts and stops. With instant replay on, a single F key works too",
         ),
         _ => ("Clip folder", None, view.folder.as_str()),
     };
@@ -500,6 +597,23 @@ fn button_row(c: &Canvas, id: ControlId, rect: RectDip, view: &View, state: &Int
             key.map_or(("Change", TextStyle::Body), |key| (key.text.as_str(), TextStyle::Strong));
         c.text(text, rect, style, Align::Center, c.theme.text);
     }
+    ring(c, state, id, rect, CONTROL_RADIUS);
+}
+
+/// A label with a button at the end that does something.
+fn action_row(
+    c: &Canvas,
+    id: ControlId,
+    row: RectDip,
+    rect: RectDip,
+    [title, note, button]: [&str; 3],
+    state: &Interaction,
+) {
+    let x = row.x + space::SM;
+    let text = RectDip { x, w: rect.x - x - space::SM, ..row };
+    label_in(c, text, title, note, c.theme.text_secondary);
+    c.fill_round(rect, CONTROL_RADIUS, state.fill(c, id).unwrap_or(c.theme.control));
+    c.text(button, rect, TextStyle::Body, Align::Center, c.theme.text);
     ring(c, state, id, rect, CONTROL_RADIUS);
 }
 
@@ -554,7 +668,8 @@ pub fn mixer(
         match id {
             ControlId::OutputList => {
                 let glyph = if view.outputs.is_some() { ICON_COLLAPSE } else { ICON_EXPAND };
-                c.small_icon(glyph, *rect, c.theme.text);
+                let arrow = RectDip { x: rect.x + rect.w - 32.0, w: 24.0, ..*rect };
+                c.small_icon(glyph, arrow, c.theme.text);
             }
             ControlId::Output(index) => {
                 let all = view.outputs.as_deref().unwrap_or_default();
@@ -718,6 +833,7 @@ mod tests {
             replay: ReplayView { recording: true, ..Default::default() },
             open_key: KeyView { text: "Alt+G".into(), ..Default::default() },
             save_key: KeyView { text: "Alt+F8".into(), ..Default::default() },
+            record_key: KeyView { text: "Alt+F9".into(), ..Default::default() },
             folder: r"C:\Users\Someone\Videos\RustHUD".into(),
             accent: ACCENTS[0].into(),
             autostart: true,
@@ -731,8 +847,8 @@ mod tests {
         let theme = Theme::new(parse_hex(&view.accent).unwrap());
         let renderer = Renderer::new().unwrap();
         let mut all = vec![];
-        let bar = layout::quick_bar(work, dpi, view.bar(&renderer, true));
-        for (part, layout) in [("bar", bar), ("settings", layout::settings(work, dpi))] {
+        let bar = layout::quick_bar(work, dpi, view.bar(&renderer));
+        for (part, layout) in [("bar", bar), ("settings", layout::settings(work, dpi, true))] {
             let size = (layout.bounds.w as u32, layout.bounds.h as u32);
             let pixels = renderer
                 .render_offscreen(size, dpi, &theme, |c| match part {
@@ -788,7 +904,7 @@ mod tests {
         let theme = Theme::new([0.30, 0.76, 1.0]);
         let renderer = Renderer::new().unwrap();
         let render = |name: &str, view: &View, state: Interaction| {
-            let layout = layout::welcome(work, 144);
+            let layout = layout::welcome(work, 144, true);
             let (w, h) = (layout.bounds.w as u32, layout.bounds.h as u32);
             let pixels = renderer
                 .render_offscreen((w, h), 144, &theme, |c| welcome(c, &layout, view, &state))
@@ -825,7 +941,7 @@ mod tests {
         let without = snapshot("none", 96, &none, Interaction::default());
         // From the HDR button's left edge onwards the bar must be unchanged.
         let work = RectPx { x: 0, y: 0, w: 2560, h: 1600 };
-        let bar = layout::quick_bar(work, 96, none.bar(&Renderer::new().unwrap(), true));
+        let bar = layout::quick_bar(work, 96, none.bar(&Renderer::new().unwrap()));
         let (width, buttons) = (bar.bounds.w as usize, bar.controls[0].1.x as usize);
         for y in 0..bar.bounds.h as usize {
             let row = (y * width + buttons) * 4..(y + 1) * width * 4;
@@ -915,7 +1031,8 @@ mod tests {
         let theme = Theme::new([0.30, 0.76, 1.0]);
         let renderer = Renderer::new().unwrap();
         let render = |name: &str, replay: ReplayView, state: Interaction| {
-            let layout = layout::replay(work, 144, replay.can_save, replay.clips.len());
+            let layout =
+                layout::replay(work, 144, replay.can_save, replay.can_film, replay.clips.len());
             let view = View { replay, ..view() };
             let (w, h) = (layout.bounds.w as u32, layout.bounds.h as u32);
             let pixels = renderer
@@ -931,6 +1048,9 @@ mod tests {
             status: "Off".into(),
             seconds: 60,
             save_hotkey: "Alt+F8".into(),
+            video_quality: Quality::P1080,
+            display: (2560, 1600),
+            film: "Needs a fullscreen game in front".into(),
             ..Default::default()
         };
         // A 16:10 picture with a gradient, in a frame that is a little wider.
@@ -943,15 +1063,24 @@ mod tests {
             recording: true,
             can_save: true,
             microphone: true,
+            can_film: true,
+            film: "Alt+F9 starts and stops it".into(),
             clips: vec![clip(Some(Arc::new(pixels))), clip(None), clip(None)],
             ..off.clone()
         };
         let hover = |id| Interaction { hover: Some(id), ..Default::default() };
+        let film = "1:02:34, 14.2 GB. Alt+F9 stops it".into();
+        let filming = ReplayView { filming: true, film, ..on.clone() };
+        let film = "Alt+F9: Another app is using it.".into();
+        let taken = ReplayView { film_problem: true, film, ..on.clone() };
         let states = [
             render("replayoff", off, Interaction::default()),
             render("replayon", on.clone(), Interaction::default()),
             render("replayhoverclip", on.clone(), hover(ControlId::ReplayClip(1))),
-            render("replayhoversave", on, hover(ControlId::ReplaySave)),
+            render("replayhoversave", on.clone(), hover(ControlId::ReplaySave)),
+            render("replayhoverfilm", on, hover(ControlId::Film)),
+            render("replayfilming", filming, Interaction::default()),
+            render("replaytaken", taken, Interaction::default()),
         ];
         for (i, a) in states.iter().enumerate() {
             assert!(states[i + 1..].iter().all(|b| a != b), "state {i} is not distinct");
@@ -970,7 +1099,6 @@ mod tests {
         };
         MixerView {
             output: Some("Speakers (Realtek(R) Audio)".into()),
-            can_flip: true,
             master: row(MASTER, "Master", "", 0.64, false, 0.5),
             rows: vec![
                 row(1, "Windows Explorer", r"C:\Windows\explorer.exe", 1.0, false, 0.7),
@@ -992,7 +1120,7 @@ mod tests {
         let render = |name: &str, view: &MixerView, state: Interaction| {
             let ids = view.ids();
             let has_output = view.output.is_some();
-            let layout = layout::mixer(work, 144, view.list(&ids), 0, has_output, view.can_flip);
+            let layout = layout::mixer(work, 144, view.list(&ids), 0, has_output);
             let (w, h) = (layout.bounds.w as u32, layout.bounds.h as u32);
             let pixels = renderer
                 .render_offscreen((w, h), 144, &theme, |c| mixer(c, &layout, view, 0, &state))

@@ -290,6 +290,27 @@ pub(super) mod tests {
         assert!(steps.is_sorted_by(|a, b| a < b) && steps[3] <= 235, "{steps:?}");
     }
 
+    /// Lines one pixel wide must turn into an even grey, wherever they fall.
+    #[test]
+    fn fine_detail_is_averaged_when_the_picture_gets_smaller() {
+        if crate::common::no_hardware() {
+            return;
+        }
+        let (gpu, _) = Gpu::for_window(HWND::default()).unwrap();
+        let converter = Converter::new(&gpu).unwrap();
+        let (width, height) = (192, 96);
+        let source = Source::new(&gpu, width, height, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        let line = |i: u32| if (i % width).is_multiple_of(4) { [255; 4] } else { [0, 0, 0, 255] };
+        let data: Vec<u8> = (0..width * height).flat_map(line).collect();
+        let data = data.as_ptr().cast();
+        unsafe { gpu.context.UpdateSubresource(&source.texture, 0, None, data, width * 4, 0) };
+        // A quarter of the source is white: 16 + 219 / 4.
+        let target = Target::new(&gpu, width / 4, height / 4).unwrap();
+        converter.convert(&gpu, &source, 1.0, &target);
+        let found = [8, 9, 20, 33].map(|x| pixel(&gpu, &target, x, 12)[0]);
+        assert!(found.iter().all(|level| level.abs_diff(71) <= 3), "{found:?}");
+    }
+
     #[test]
     fn other_shapes_get_black_bars() {
         if crate::common::no_hardware() {

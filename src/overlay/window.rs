@@ -323,7 +323,7 @@ extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 /// The modifiers held down, as `MOD_` flags.
-fn held_modifiers() -> u32 {
+pub fn held_modifiers() -> u32 {
     let keys = [
         (VK_MENU, MOD_ALT),
         (VK_CONTROL, MOD_CONTROL),

@@ -5,6 +5,7 @@
 use super::*;
 use crate::common;
 use crate::profiles::engine::System;
+use crate::replay::movie::Movie;
 use crate::{
     audio::{devices, model::Stream, wasapi::Session},
     overlay::{layout::MASTER, window::PanelKind},
@@ -113,7 +114,11 @@ fn first_start(dir: &Path) -> App {
     let store = ConfigStore::load(dir.join("config.toml"));
     let overlay = Overlay::new(Theme::new(store.config.accent_rgb())).unwrap();
     let tray = Tray::new(HWND::default(), HICON::default());
-    App::new(HWND::default(), store, tray, overlay)
+    let mut app = App::new(HWND::default(), store, tray, overlay);
+    // The windows of these tests can be clicked by whoever sits at the PC, and a test must never
+    // really install anything.
+    (app.places, app.can_install, app.install_too) = (None, true, true);
+    app
 }
 
 impl App {
@@ -166,11 +171,6 @@ impl App {
         let lp = (at.y as u16 as isize) << 16 | at.x as u16 as isize;
         unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(LPARAM(lp))) };
         self.run_for(Duration::from_millis(60));
-    }
-
-    /// A command as it arrives from a hotkey or the tray.
-    fn command_from_outside(&mut self, command: Command) {
-        self.handle(Event::Command(command));
     }
 
     fn click(&mut self, id: ControlId) {
@@ -249,6 +249,8 @@ fn unusable_hotkeys_are_explained_and_the_old_one_comes_back() {
 
     tap(&mut app, save, modifiers);
     assert_eq!(problem(&app), Some("Those keys already save a clip."));
+    tap(&mut app, VK_F9, MOD_ALT);
+    assert_eq!(problem(&app), Some("Those keys already record a video."));
     tap(&mut app, VK_C, MOD_CONTROL);
     assert!(problem(&app).unwrap().contains("Ctrl+C"));
     // Another program's hotkey: found by trying, or never arriving at all.
@@ -288,47 +290,100 @@ fn a_chosen_folder_is_kept_only_when_clips_can_go_there() {
 }
 
 #[test]
-#[ignore = "shows the welcome card and the folder dialog for some seconds"]
-fn live_welcome_sets_up_and_leaves_for_the_mixer() {
+#[ignore = "shows the window with the folder dialog for some seconds"]
+fn live_the_window_sets_up_changes_keys_and_comes_back() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = first_start(dir.path());
-    app.command(Command::Open);
-    app.run_for(Duration::from_millis(300));
-    assert!(app.welcome && app.overlay.settings_open() && !app.overlay.mixer_open());
+    app.controller = create_controller().unwrap();
+    app.command(Command::OpenWindow);
+    let is_open = |app: &App| app.home.as_ref().is_some_and(Home::is_open);
+    app.run_for(Duration::from_millis(500));
+    assert!(is_open(&app) && !app.overlay.is_open() && !app.told.folder.is_empty());
 
-    // The dialog keeps the overlay open, and its answer arrives.
+    // The dialog belongs to the window, and its answer arrives.
     let picked = dir.path().join("Clips");
     fs::create_dir(&picked).unwrap();
     app.clip_folder = picked.clone();
-    app.click_on(PanelKind::Settings, ControlId::ClipFolder);
-    assert!(app.choosing);
+    app.window_said(Said::Control(ControlId::ClipFolder));
     let title = w!("Where should clips go?");
     app.wait_for("the dialog", |_| unsafe { FindWindowW(None, title) }.is_ok());
     app.run_for(Duration::from_millis(800));
-    app.handle(Event::Deactivated(HWND::default()));
-    app.command_from_outside(Command::Toggle);
-    assert!(app.overlay.is_open());
     let dialog = unsafe { FindWindowW(None, title) }.unwrap();
+    assert_eq!(unsafe { GetWindow(dialog, GW_OWNER) }.unwrap(), app.home.as_ref().unwrap().hwnd());
     unsafe {
         let ok = WPARAM(IDOK.0 as usize);
         PostMessageW(Some(dialog), WM_COMMAND, ok, LPARAM(0)).unwrap();
     }
-    app.wait_for("the answer", |app| {
-        // There is no controller window here to be told about it.
-        app.read_news();
-        !app.choosing
-    });
+    app.wait_for("the answer", |app| !app.choosing);
     assert_eq!(app.store.config.replay.folder, Some(picked));
 
-    app.click_on(PanelKind::Settings, ControlId::Done);
-    app.run_for(Duration::from_millis(300));
-    assert!(!app.welcome && app.overlay.mixer_open() && !app.overlay.settings_open());
-    app.close();
-    app.command(Command::Open);
-    app.run_for(Duration::from_millis(300));
-    assert!(app.overlay.mixer_open());
-    app.close();
-    app.run_for(Duration::from_millis(300));
+    // A hotkey chosen in the window: the key goes there, and the app tries and keeps it.
+    let modifiers = MOD_CONTROL | MOD_WIN | MOD_SHIFT;
+    let [(vk, text)] = free_keys(modifiers);
+    app.window_said(Said::Control(ControlId::SaveKey));
+    app.run_for(Duration::from_millis(200));
+    assert!(app.told.save_key.listening);
+    let hwnd = app.home.as_ref().unwrap().hwnd();
+    let key = Some(WPARAM(vk.0 as usize));
+    unsafe { SendMessageW(hwnd, WM_KEYDOWN, key, None) };
+    app.wait_for("the key", |app| app.capture.as_ref().is_none_or(|c| c.accepted.is_some()));
+    unsafe { SendMessageW(hwnd, WM_KEYUP, key, None) };
+    app.wait_for("the end", |app| app.capture.is_none());
+    let alone = hotkey::describe(Hotkey { modifiers: 0, vk: vk.0 as u32 }).unwrap();
+    assert_eq!(app.store.config.replay.save_hotkey, alone);
+    // Nobody holds modifiers here, so say it with them.
+    app.window_said(Said::Control(ControlId::OpenKey));
+    app.window_said(Said::Press(vk.0, modifiers.0));
+    app.window_said(Said::Release(vk.0));
+    assert_eq!(app.store.config.hotkey, text);
+    unsafe {
+        let _ = UnregisterHotKey(Some(app.controller), HOTKEY_ID);
+    }
+
+    // The end of the welcome page is remembered. Nothing is installed by this test.
+    app.window_said(Said::Control(ControlId::InstallToo));
+    assert!(!app.install_too);
+    app.window_said(Said::Control(ControlId::Done));
+    assert!(ConfigStore::load(dir.path().join("config.toml")).config.set_up);
+    assert!(app.restart.is_none());
+
+    // A second start or the tray brings the same window back, and after closing a new one.
+    app.command(Command::OpenWindow);
+    assert_eq!(app.home.as_ref().unwrap().hwnd(), hwnd);
+    unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap() };
+    app.wait_for("the window to close", |app| app.home.is_none());
+    app.command(Command::OpenSettings);
+    app.run_for(Duration::from_millis(400));
+    assert!(is_open(&app));
+    app.home = None;
+}
+
+#[test]
+fn an_update_waits_for_a_quiet_moment_and_says_what_it_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    let note = |app: &App| (app.update_view().note, app.update_view().button);
+    assert_eq!(note(&app).1, Some("Check now"));
+    app.updating = Updating::Checking;
+    assert_eq!(note(&app), ("Asking GitHub".into(), None));
+    app.update_found(Ok(None));
+    assert_eq!(note(&app).0, "This is the latest version");
+    app.checked = Some(Instant::now());
+    app.update_found(Err(update::Problem::Damaged));
+    assert!(app.checked.is_none() && note(&app).0.contains("damaged"));
+    let version = Version::parse("9.0.0").unwrap();
+    app.update_found(Ok(Some((version, b"MZ".to_vec()))));
+    assert_eq!(note(&app), ("Version 9.0.0 is ready".into(), Some("Restart now")));
+    // A clip is being written, so neither the timer nor the button may end the program.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    app.saving.push(thread::spawn(move || {
+        let _ = wait.recv();
+    }));
+    assert!(app.is_busy() && !app.is_quiet());
+    app.look_after_updates();
+    app.restart_updated(false);
+    assert!(app.restart.is_none() && matches!(app.updating, Updating::Ready(..)));
+    go.send(()).unwrap();
 }
 
 #[test]
@@ -670,7 +725,7 @@ fn live_replay_records_a_game_by_itself_and_saves_it() {
     println!("brightest pixel in the last frames: {brightest:?}");
     assert!(brightest.iter().filter(|level| **level < 30).count() >= 8, "the overlay is visible");
 
-    // The clip opens in the trimmer once, however often it is clicked, and closes with the app.
+    // The clip opens in the window once, however often it is clicked, and closes with the app.
     for _ in 0..2 {
         if !app.overlay.replay_open() {
             app.command(Command::Open);
@@ -679,14 +734,102 @@ fn live_replay_records_a_game_by_itself_and_saves_it() {
         }
         app.click_on(PanelKind::Replay, ControlId::ReplayClip(0));
         assert!(!app.overlay.is_open());
-        assert_eq!(app.trimmers.len(), 1);
-        assert!(app.trimmers[0].is_open() && app.trimmers[0].path() == path);
+        app.run_for(Duration::from_millis(500));
+        assert!(app.home.as_ref().unwrap().is_open());
     }
-    app.run_for(Duration::from_millis(500));
-    app.trimmers.clear();
+    app.home = None;
 
     drop(game);
     app.wait_for("recording to stop", |app| app.recording.is_none());
+    app.dismiss();
+    app.run_for(Duration::from_millis(400));
+}
+
+/// Presses the hotkey for long recordings as Windows reports it.
+fn press_record(app: &mut App) {
+    let pressed = WPARAM(RECORD_HOTKEY_ID as usize);
+    unsafe { SendMessageW(app.controller, WM_HOTKEY, Some(pressed), None) };
+    app.run_for(Duration::from_millis(100));
+}
+
+fn videos(app: &App) -> Vec<Movie> {
+    let found = clips::recent(&app.clip_folder, 9);
+    found.iter().map(|path| Movie::open(path).unwrap()).collect()
+}
+
+#[test]
+#[ignore = "shows a flashing window with quiet beeps and records it for some seconds"]
+fn live_a_video_is_recorded_with_and_without_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app(dir.path());
+    app.controller = create_controller().unwrap();
+    app.clip_folder = dir.path().join("clips");
+    let [(_, key)] = free_keys(MOD_CONTROL | MOD_SHIFT);
+    app.store.config.replay.record_hotkey = key.clone();
+    app.store.config.replay.video_quality = Quality::P720;
+    app.register_record_hotkey();
+    assert!(!is_free(&key), "it works without replay");
+    let game = common::Game::start_flashing();
+    app.run_for(Duration::from_millis(500));
+    assert!(app.recording.is_none() && app.foreground.is_none(), "nothing runs until asked");
+
+    // Without replay: one press starts, the next one stops everything again.
+    press_record(&mut app);
+    if app.recording.is_none() {
+        // Windows may keep the game out of the front when nobody uses the PC.
+        println!("the game was not in front: {}", game.in_front());
+        let found = foreground::describe(game.hwnd, game.pid, common::game_exe());
+        app.set_watching(true);
+        app.record(found);
+        app.start_film();
+    }
+    // What Windows really has in front is looked at first.
+    app.run_for(Duration::from_millis(100));
+    app.handle(Event::Foreground(game.hwnd));
+    app.run_for(Duration::from_millis(3000));
+    assert!(app.filming().unwrap().progress.length() > SECOND);
+    app.command(Command::SaveClip);
+    assert!(app.saving.len() == 1, "clips are off");
+    // Another program in front pauses it, and does not end it.
+    app.handle(Event::Foreground(unsafe { GetShellWindow() }));
+    app.run_for(Duration::from_millis(1500));
+    app.handle(Event::Foreground(game.hwnd));
+    app.run_for(Duration::from_millis(1000));
+    press_record(&mut app);
+    app.wait_for("the video", |app| app.recording.is_none());
+    assert!(app.foreground.is_none(), "nothing keeps running");
+    let [video] = &videos(&app)[..] else { panic!("one video") };
+    println!("{}x{}, {} s", video.format.width, video.format.height, video.length / SECOND);
+    assert_eq!(video.format.width.min(video.format.height), 720);
+    assert!((3 * SECOND..5 * SECOND).contains(&video.length), "{}", video.length);
+
+    // With replay, from the card. Turning replay off leaves the video alone.
+    app.toggle_replay();
+    app.run_for(Duration::from_millis(100));
+    app.handle(Event::Foreground(game.hwnd));
+    app.wait_for("recording to start", |app| app.recording.is_some());
+    app.run_for(Duration::from_millis(1500));
+    app.command(Command::Open);
+    app.run_for(Duration::from_millis(300));
+    app.click_on(PanelKind::QuickBar, ControlId::Replay);
+    app.click_on(PanelKind::Replay, ControlId::FilmQuality(1));
+    app.click_on(PanelKind::Replay, ControlId::ReplayQuality(0));
+    app.click_on(PanelKind::Replay, ControlId::Film);
+    assert!(app.filming().is_some());
+    app.run_for(Duration::from_millis(2500));
+    assert_eq!(app.recording.as_ref().unwrap().recorder.clip().unwrap().format.height, 720);
+    app.click_on(PanelKind::Replay, ControlId::ReplayOn);
+    app.run_for(Duration::from_millis(500));
+    assert!(app.filming().is_some() && app.recording.as_ref().unwrap().recorder.clip().is_none());
+    // The game closing finishes the file by itself.
+    drop(game);
+    app.wait_for("the recording to end", |app| app.recording.is_none());
+    app.wait_for("the file", |app| videos(app).len() == 2);
+    let video = &videos(&app)[0];
+    assert_eq!(video.format.width.min(video.format.height), 1080);
+    assert!(video.length > 2 * SECOND);
+    let saved = ConfigStore::load(dir.path().join("config.toml")).config.replay;
+    assert_eq!([saved.clip_quality, saved.video_quality], [Quality::P720, Quality::P1080]);
     app.dismiss();
     app.run_for(Duration::from_millis(400));
 }
@@ -704,7 +847,10 @@ fn live_saving_leaves_an_exclusive_fullscreen_game_alone() {
         let game = common::Game::start_exclusive(kind);
         assert!(game.in_front() && foreground::display_is_taken(), "{:?}", common::focus_log());
         app.wait_for("recording to start", |app| app.recording.is_some());
-        app.run_for(Duration::from_millis(2000));
+        // Windows can take a second to let the display be read after the game took it.
+        let has_pictures = |app: &App| app.recording.as_ref().unwrap().recorder.clip().is_some();
+        app.wait_for("the first pictures", |app| has_pictures(app));
+        app.run_for(Duration::from_millis(1000));
         let before = common::focus_log();
         for number in 1..=2 {
             app.command(Command::SaveClip);

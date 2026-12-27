@@ -10,14 +10,20 @@ use crate::replay::{
 };
 use std::path::Path;
 use windows::Win32::{
+    Graphics::Dwm::DwmFlush,
     System::DataExchange::*,
     UI::Shell::{DragQueryFileW, HDROP},
 };
 
 fn record(path: &Path, seconds: u64) {
     let game = common::Game::start_flashing();
-    let options =
-        Options { window: game.hwnd, pid: game.pid, length: 60 * SECOND, microphone: false };
+    let options = Options {
+        window: game.hwnd,
+        pid: game.pid,
+        length: 60 * SECOND,
+        microphone: false,
+        clips: Some(Default::default()),
+    };
     let recorder = Recorder::start(options, || panic!("recording failed"));
     thread::sleep(Duration::from_secs(seconds));
     let clip = recorder.clip().unwrap();
@@ -36,6 +42,35 @@ fn run_for<T>(time: Duration, look: impl FnOnce(&mut Window) -> T) -> T {
         let _ = unsafe { DwmFlush() };
     }
     WINDOW.with_borrow_mut(|window| look(window.as_mut().unwrap()))
+}
+
+/// An empty window to put the trimmer in.
+fn frame() -> HWND {
+    unsafe {
+        let style = WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN;
+        let none = WINDOW_EX_STYLE(0);
+        CreateWindowExW(
+            none,
+            w!("STATIC"),
+            w!("Trimmer test"),
+            style,
+            60,
+            60,
+            1560,
+            1320,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+}
+
+fn open(path: &Path, movie: Movie) -> (HWND, HWND) {
+    let (frame, theme) = (frame(), Theme::new([0.3, 0.76, 1.0]));
+    let area = RECT { left: 0, top: 0, right: 1500, bottom: 1250 };
+    (frame, create(frame, area, path.into(), movie, theme).unwrap())
 }
 
 fn send(hwnd: HWND, msg: u32, (x, y): (f32, f32)) {
@@ -149,9 +184,7 @@ fn live_trimmer_plays_cuts_and_copies() {
     let start = Instant::now();
     let movie = Movie::open(&path).unwrap();
     let (length, pictures) = (movie.length, movie.pictures.len());
-    let hwnd =
-        create(path.clone(), "Stand-in, 18:42 - RustHUD", movie, Theme::new([0.3, 0.76, 1.0]))
-            .unwrap();
+    let (frame, hwnd) = open(&path, movie);
     println!("open after {:?}, {pictures} pictures", start.elapsed());
     let loaded = run_for(Duration::from_millis(1500), |w| {
         (w.sound.is_some(), w.screen.as_ref().unwrap().shown)
@@ -197,22 +230,6 @@ fn live_trimmer_plays_cuts_and_copies() {
     assert!(loud > 0.001 && muted < loud / 20.0);
     click(hwnd, mute);
 
-    // Windows' own loop during a resize must not stop playing.
-    let at = run_for(Duration::ZERO, |w| {
-        assert!(w.model.playing);
-        w.model.at
-    });
-    unsafe {
-        SendMessageW(hwnd, WM_ENTERSIZEMOVE, None, None);
-        let (end, mut msg) = (Instant::now() + Duration::from_millis(500), MSG::default());
-        while Instant::now() < end {
-            let _ = GetMessageW(&mut msg, None, 0, 0);
-            DispatchMessageW(&msg);
-        }
-        SendMessageW(hwnd, WM_EXITSIZEMOVE, None, None);
-    }
-    let moved = WINDOW.with_borrow(|w| w.as_ref().unwrap().model.at) - at;
-    assert!(moved > SECOND * 4 / 10, "stood still: {moved}");
     click(hwnd, play);
     assert!(!run_for(Duration::ZERO, |w| w.model.playing));
 
@@ -312,10 +329,11 @@ fn live_trimmer_plays_cuts_and_copies() {
     click(hwnd, copy);
     assert!(run_for(Duration::ZERO, |w| w.exporting.is_some()));
     let start = Instant::now();
-    unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+    close(hwnd);
     println!("closed during an export in {:?}", start.elapsed());
     assert!(WINDOW.with_borrow(Option::is_none));
     assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    unsafe { DestroyWindow(frame).unwrap() };
     thread::sleep(Duration::from_millis(300));
     assert_eq!(files(), count);
     if std::env::var_os("RUSTHUD_SNAPSHOTS").is_some() {
@@ -337,7 +355,7 @@ fn live_trimmer_opens_and_closes_often() {
     let seconds = std::env::var("RUSTHUD_SECONDS").ok().and_then(|text| text.parse().ok());
     while start.elapsed() < Duration::from_secs(seconds.unwrap_or(30)) {
         let movie = Movie::open(&path).unwrap();
-        create(path.clone(), "RustHUD", movie, Theme::new([0.3, 0.76, 1.0])).unwrap();
+        let (frame, _) = open(&path, movie);
         run_for(Duration::from_millis(30 + count % 5 * 40), |w| {
             assert!(w.model.problem.is_none());
             w.model.key(VK_SPACE, false, false);
@@ -349,7 +367,8 @@ fn live_trimmer_opens_and_closes_often() {
             w.hwnd
         });
         run_for(Duration::from_millis(count % 7 * 20), |_| {});
-        unsafe { SendMessageW(hwnd, WM_CLOSE, None, None) };
+        close(hwnd);
+        unsafe { DestroyWindow(frame).unwrap() };
         linger::release_rested();
         count += 1;
     }

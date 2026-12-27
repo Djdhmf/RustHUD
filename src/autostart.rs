@@ -18,13 +18,17 @@ pub fn is_enabled() -> bool {
 }
 
 pub fn set(enabled: bool) -> Result<()> {
+    set_for(&std::env::current_exe()?, enabled)
+}
+
+/// The same for another copy of the program.
+pub fn set_for(exe: &Path, enabled: bool) -> Result<()> {
     unsafe {
         if !enabled {
             let result = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, VALUE);
             return if result == ERROR_FILE_NOT_FOUND { Ok(()) } else { result.ok() };
         }
-        let exe = std::env::current_exe()?;
-        let command = HSTRING::from(command_for(&exe));
+        let command = HSTRING::from(command_for(exe));
         // The stored size includes the terminating null.
         let bytes = (command.len() + 1) * size_of::<u16>();
         RegSetKeyValueW(

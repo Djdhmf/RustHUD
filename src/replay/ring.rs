@@ -93,6 +93,11 @@ impl Ring {
         self.trim();
     }
 
+    /// Forgets everything.
+    pub fn clear(&mut self) {
+        *self = Self::new(self.length);
+    }
+
     /// Pictures of different formats cannot share a clip, so a new format starts over.
     pub fn set_format(&mut self, format: VideoFormat) {
         if self.format.as_ref() != Some(&format) {

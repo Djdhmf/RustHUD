@@ -110,6 +110,16 @@ pub fn display_is_taken() -> bool {
         .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
 }
 
+/// The size of the display a window is on, in pixels.
+pub fn display_size(hwnd: HWND) -> (u32, u32) {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    let screen = info.rcMonitor;
+    ((screen.right - screen.left) as u32, (screen.bottom - screen.top) as u32)
+}
+
 /// True for exclusive or borderless fullscreen. A maximised window with a title bar is not,
 /// even when a hidden taskbar lets it cover the whole monitor.
 pub fn is_fullscreen(hwnd: HWND) -> bool {

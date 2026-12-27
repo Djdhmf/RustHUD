@@ -10,10 +10,11 @@ use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, hash_map::Entry},
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 use windows::{
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{HMODULE, HWND},
         Graphics::{
             Direct2D::{Common::*, *},
             Direct3D::D3D_DRIVER_TYPE_WARP,
@@ -25,7 +26,7 @@ use windows::{
     },
     core::{Error, Interface, PCWSTR, Result, w},
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextStyle {
@@ -62,6 +63,8 @@ pub struct Renderer {
     formats: Formats,
     /// App icons by file and pixel size. `None` marks files without an icon.
     icons: RefCell<HashMap<(PathBuf, u32), Option<ID2D1Bitmap1>>>,
+    /// Pictures that are drawn again and again, for as long as somebody else has them.
+    pictures: RefCell<Vec<(Weak<Pixels>, ID2D1Bitmap1)>>,
 }
 
 impl Renderer {
@@ -124,7 +127,31 @@ impl Renderer {
                 dwrite,
                 formats,
                 icons: RefCell::default(),
+                pictures: RefCell::default(),
             })
+        }
+    }
+
+    /// Something to draw on that fills an ordinary window.
+    pub fn swap_chain(&self, hwnd: HWND, w: u32, h: u32) -> Result<IDXGISwapChain1> {
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_NONE,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ..Default::default()
+        };
+        unsafe {
+            let none = None::<&IDXGIOutput>;
+            let factory = &self.dxgi_factory;
+            let swap = factory.CreateSwapChainForHwnd(&self.d3d, hwnd, &desc, None, none)?;
+            // Alt+Enter would otherwise make it fullscreen.
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+            Ok(swap)
         }
     }
 
@@ -350,13 +377,53 @@ impl Canvas<'_> {
         drawn
     }
 
+    /// Moves everything that is drawn meanwhile.
+    pub fn moved(&self, x: f32, y: f32, paint: impl FnOnce()) {
+        let dc: &ID2D1RenderTarget = &self.renderer.dc;
+        unsafe { dc.SetTransform(&Matrix3x2::translation(x, y)) };
+        paint();
+        unsafe { dc.SetTransform(&Matrix3x2::identity()) };
+    }
+
+    /// Cuts off everything outside the rectangle that is drawn meanwhile.
+    pub fn clipped(&self, rect: RectDip, paint: impl FnOnce()) {
+        let dc: &ID2D1RenderTarget = &self.renderer.dc;
+        unsafe { dc.PushAxisAlignedClip(&rounded(rect, 0.0).rect, D2D1_ANTIALIAS_MODE_ALIASED) };
+        paint();
+        unsafe { dc.PopAxisAlignedClip() };
+    }
+
     /// Draws a picture so that it covers the rectangle, cutting off what sticks out.
     pub fn picture(&self, picture: &Pixels, rect: RectDip) {
-        self.attempt(|dc| unsafe {
-            let extent = D2D_SIZE_U { width: picture.width, height: picture.height };
-            let pixels = Some(picture.bgra.as_ptr().cast());
-            let bitmap =
-                dc.CreateBitmap(extent, pixels, picture.width * 4, &bitmap_properties())?;
+        self.attempt(|dc| self.draw_bitmap(dc, &load_picture(dc, picture)?, picture, rect));
+    }
+
+    /// The same for a picture that stays for many frames, which is handed to the device only once.
+    pub fn kept_picture(&self, picture: &Arc<Pixels>, rect: RectDip) {
+        self.attempt(|dc| {
+            let mut all = self.renderer.pictures.borrow_mut();
+            let known = all.iter().find(|(other, _)| other.as_ptr() == Arc::as_ptr(picture));
+            let bitmap = match known {
+                Some((_, bitmap)) => bitmap.clone(),
+                None => {
+                    all.retain(|(other, _)| other.strong_count() > 0);
+                    let bitmap = load_picture(dc, picture)?;
+                    all.push((Arc::downgrade(picture), bitmap.clone()));
+                    bitmap
+                }
+            };
+            self.draw_bitmap(dc, &bitmap, picture, rect)
+        });
+    }
+
+    fn draw_bitmap(
+        &self,
+        dc: &ID2D1DeviceContext,
+        bitmap: &ID2D1Bitmap1,
+        picture: &Pixels,
+        rect: RectDip,
+    ) -> Result<()> {
+        unsafe {
             let (w, h) = (picture.width as f32, picture.height as f32);
             let scale = (rect.w / w).max(rect.h / h);
             let (cut_w, cut_h) = (rect.w / scale, rect.h / scale);
@@ -364,9 +431,9 @@ impl Canvas<'_> {
             let (target, part) = (rounded(rect, 0.0).rect, rounded(part, 0.0).rect);
             let mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
             let dc: &ID2D1RenderTarget = dc;
-            dc.DrawBitmap(&bitmap, Some(&target), 1.0, mode, Some(&part));
+            dc.DrawBitmap(bitmap, Some(&target), 1.0, mode, Some(&part));
             Ok(())
-        });
+        }
     }
 
     /// Draws a texture of the renderer's own device, without rounding or cutting.
@@ -413,6 +480,12 @@ fn load_icon(dc: &ID2D1DeviceContext, exe: &Path, size: u32) -> Result<Option<ID
     let extent = D2D_SIZE_U { width: icon.size, height: icon.size };
     let pixels = Some(icon.bgra.as_ptr().cast());
     unsafe { dc.CreateBitmap(extent, pixels, icon.size * 4, &bitmap_properties()).map(Some) }
+}
+
+fn load_picture(dc: &ID2D1DeviceContext, picture: &Pixels) -> Result<ID2D1Bitmap1> {
+    let extent = D2D_SIZE_U { width: picture.width, height: picture.height };
+    let pixels = Some(picture.bgra.as_ptr().cast());
+    unsafe { dc.CreateBitmap(extent, pixels, picture.width * 4, &bitmap_properties()) }
 }
 
 fn bitmap_properties() -> D2D1_BITMAP_PROPERTIES1 {

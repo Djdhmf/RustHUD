@@ -9,21 +9,22 @@ use super::{
 use std::io::{self, Write};
 
 /// Ticks per second for the picture track, and for the file as a whole.
-const PICTURE_SCALE: i64 = 90_000;
+pub(super) const PICTURE_SCALE: i64 = 90_000;
 /// Pictures and sound alternate in stretches of this length.
 const STRETCH: i64 = SECOND / 2;
 /// AAC, 48 kHz, stereo.
 const SOUND_CONFIG: [u8; 2] = [0x11, 0x90];
 
 pub fn write(clip: &Clip, out: &mut impl Write) -> io::Result<()> {
-    let plan = Plan::new(clip);
+    let contents = Contents::of(clip);
+    let plan = Plan::new(&contents);
     let head = file_type();
     // Offsets take the same space whatever their value, so a first pass finds the index's size.
-    let index_len = plan.index(clip, 0).len();
+    let index_len = plan.index(&contents, 0).len();
     let data_header = 16;
     let first = (head.len() + index_len + data_header) as u64;
     out.write_all(&head)?;
-    out.write_all(&plan.index(clip, first))?;
+    out.write_all(&plan.index(&contents, first))?;
     out.write_all(&1u32.to_be_bytes())?;
     out.write_all(b"mdat")?;
     out.write_all(&(plan.data_len + data_header as u64).to_be_bytes())?;
@@ -38,38 +39,68 @@ pub fn write(clip: &Clip, out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-/// Neighbouring samples of one track.
-struct Chunk {
-    track: usize,
-    first: usize,
-    count: usize,
-    /// From the start of the data.
-    offset: u64,
+/// A picture or a sound packet, as the index describes it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Entry {
+    pub time: i64,
+    pub len: u32,
+    pub key: bool,
 }
 
-struct Plan {
-    order: Vec<Chunk>,
-    data_len: u64,
+/// Everything the index says about the samples, without the samples themselves.
+pub(super) struct Contents {
+    pub format: VideoFormat,
+    pub start: i64,
+    pub end: i64,
+    pub pictures: Vec<Entry>,
+    pub sound: Vec<(Track, Vec<Entry>)>,
+}
+
+impl Contents {
+    fn of(clip: &Clip) -> Self {
+        let picture = |p: &Picture| Entry { time: p.time, len: p.data.len() as u32, key: p.key };
+        let packet = |p: &Packet| Entry { time: p.time, len: p.data.len() as u32, key: true };
+        let sound = clip.sound.iter();
+        Self {
+            format: clip.format.clone(),
+            start: clip.start(),
+            end: clip.end(),
+            pictures: clip.pictures.iter().map(picture).collect(),
+            sound: sound.map(|(track, all)| (*track, all.iter().map(packet).collect())).collect(),
+        }
+    }
+}
+
+/// Neighbouring samples of one track.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Chunk {
+    /// 0 for the picture, then the sound tracks in order.
+    pub track: usize,
+    pub first: usize,
+    pub count: usize,
+    /// From the start of the data.
+    pub offset: u64,
+}
+
+pub(super) struct Plan {
+    pub order: Vec<Chunk>,
+    pub data_len: u64,
 }
 
 impl Plan {
-    fn new(clip: &Clip) -> Self {
-        let pictures = clip.pictures.iter().map(|p| (p.time, p.data.len())).collect();
-        let sound = |(_, packets): &(Track, Vec<Packet>)| {
-            packets.iter().map(|p| (p.time, p.data.len())).collect()
-        };
-        let tracks: Vec<Vec<(i64, usize)>> =
-            std::iter::once(pictures).chain(clip.sound.iter().map(sound)).collect();
+    fn new(clip: &Contents) -> Self {
+        let sound = clip.sound.iter().map(|(_, packets)| &packets[..]);
+        let tracks: Vec<&[Entry]> = std::iter::once(&clip.pictures[..]).chain(sound).collect();
         let mut next = vec![0; tracks.len()];
-        let (mut order, mut offset, mut until) = (vec![], 0, clip.start() + STRETCH);
+        let (mut order, mut offset, mut until) = (vec![], 0, clip.start + STRETCH);
         while tracks.iter().zip(&next).any(|(track, next)| *next < track.len()) {
             for (track, samples) in tracks.iter().enumerate() {
                 let first = next[track];
                 let chunk: Vec<_> =
-                    samples[first..].iter().take_while(|(time, _)| *time < until).collect();
+                    samples[first..].iter().take_while(|entry| entry.time < until).collect();
                 if !chunk.is_empty() {
                     order.push(Chunk { track, first, count: chunk.len(), offset });
-                    offset += chunk.iter().map(|(_, len)| *len as u64).sum::<u64>();
+                    offset += chunk.iter().map(|entry| entry.len as u64).sum::<u64>();
                     next[track] += chunk.len();
                 }
             }
@@ -78,8 +109,9 @@ impl Plan {
         Self { order, data_len: offset }
     }
 
-    fn index(&self, clip: &Clip, first: u64) -> Vec<u8> {
-        let length = scale(clip.end() - clip.start(), PICTURE_SCALE);
+    /// The index. Without any samples it is the start of a file that continues in fragments.
+    pub fn index(&self, clip: &Contents, first: u64) -> Vec<u8> {
+        let length = scale(clip.end - clip.start, PICTURE_SCALE);
         let mut index = Bytes::default();
         index.boxed(b"moov", |b| {
             b.full(b"mvhd", 0, 0, |b| {
@@ -96,6 +128,16 @@ impl Plan {
             self.picture_track(b, clip, length, first);
             for number in 0..clip.sound.len() {
                 self.sound_track(b, clip, number, length, first);
+            }
+            if clip.pictures.is_empty() {
+                b.boxed(b"mvex", |b| {
+                    for id in 1..=clip.sound.len() as u32 + 1 {
+                        // Fragments bring their own times and sizes.
+                        b.full(b"trex", 0, 0, |b| {
+                            [id, 1, 0, 0, 0].into_iter().for_each(|v| b.u32(v))
+                        });
+                    }
+                });
             }
         });
         index.0
@@ -117,9 +159,9 @@ impl Plan {
         });
     }
 
-    fn picture_track(&self, b: &mut Bytes, clip: &Clip, length: i64, first: u64) {
+    fn picture_track(&self, b: &mut Bytes, clip: &Contents, length: i64, first: u64) {
         let VideoFormat { width, height, .. } = clip.format;
-        let ticks = |picture: &Picture| scale(picture.time - clip.start(), PICTURE_SCALE);
+        let ticks = |picture: &Entry| scale(picture.time - clip.start, PICTURE_SCALE);
         let starts: Vec<i64> = clip.pictures.iter().map(ticks).chain([length]).collect();
         b.boxed(b"trak", |b| {
             track_header(b, 1, length, 3, (width, height));
@@ -143,13 +185,15 @@ impl Plan {
                                 b.u32(run[0] as u32);
                             }
                         });
-                        b.full(b"stss", 0, 0, |b| {
-                            let keys = clip.pictures.iter().enumerate().filter(|(_, p)| p.key);
-                            let keys: Vec<u32> = keys.map(|(i, _)| i as u32 + 1).collect();
-                            b.u32(keys.len() as u32);
-                            keys.into_iter().for_each(|key| b.u32(key));
-                        });
-                        b.sizes(clip.pictures.iter().map(|picture| picture.data.len()));
+                        if !clip.pictures.is_empty() {
+                            b.full(b"stss", 0, 0, |b| {
+                                let keys = clip.pictures.iter().enumerate().filter(|(_, p)| p.key);
+                                let keys: Vec<u32> = keys.map(|(i, _)| i as u32 + 1).collect();
+                                b.u32(keys.len() as u32);
+                                keys.into_iter().for_each(|key| b.u32(key));
+                            });
+                        }
+                        b.sizes(&clip.pictures);
                         self.chunks(b, 0, first);
                     });
                 });
@@ -157,31 +201,33 @@ impl Plan {
         });
     }
 
-    fn sound_track(&self, b: &mut Bytes, clip: &Clip, number: usize, length: i64, first: u64) {
+    fn sound_track(&self, b: &mut Bytes, clip: &Contents, number: usize, length: i64, first: u64) {
         let (track, packets) = &clip.sound[number];
         let frames = (packets.len() * BLOCK) as i64;
         // Only the default track is enabled, or some players would play the same sound twice.
         let flags = if number == 0 { 3 } else { 2 };
         b.boxed(b"trak", |b| {
             track_header(b, number as u32 + 2, length, flags, (0, 0));
-            b.boxed(b"edts", |b| {
-                // Sound rarely starts exactly with the picture: skip into it, or wait for it.
-                let skip = time_to_frames(clip.start() - packets[0].time);
-                let wait = scale((packets[0].time - clip.start()).max(0), PICTURE_SCALE);
-                b.full(b"elst", 0, 0, |b| {
-                    b.u32(if wait > 0 { 2 } else { 1 });
-                    if wait > 0 {
-                        b.u32(wait as u32);
-                        b.u32(u32::MAX);
+            if let Some(sound) = packets.first() {
+                b.boxed(b"edts", |b| {
+                    // Sound rarely starts exactly with the picture: skip into it, or wait for it.
+                    let skip = time_to_frames(clip.start - sound.time);
+                    let wait = scale((sound.time - clip.start).max(0), PICTURE_SCALE);
+                    b.full(b"elst", 0, 0, |b| {
+                        b.u32(if wait > 0 { 2 } else { 1 });
+                        if wait > 0 {
+                            b.u32(wait as u32);
+                            b.u32(u32::MAX);
+                            b.u32(0x0001_0000);
+                        }
+                        let skip = skip.max(0);
+                        let heard = (frames - skip) * PICTURE_SCALE / SAMPLE_RATE;
+                        b.u32(heard.min(length - wait) as u32);
+                        b.u32(skip as u32);
                         b.u32(0x0001_0000);
-                    }
-                    let skip = skip.max(0);
-                    let heard = (frames - skip) * PICTURE_SCALE / SAMPLE_RATE;
-                    b.u32(heard.min(length - wait) as u32);
-                    b.u32(skip as u32);
-                    b.u32(0x0001_0000);
+                    });
                 });
-            });
+            }
             b.boxed(b"mdia", |b| {
                 media_header(b, SAMPLE_RATE, frames, b"soun", track.name());
                 b.boxed(b"minf", |b| {
@@ -193,11 +239,13 @@ impl Plan {
                             sound_entry(b);
                         });
                         b.full(b"stts", 0, 0, |b| {
-                            b.u32(1);
-                            b.u32(packets.len() as u32);
-                            b.u32(BLOCK as u32);
+                            b.u32(!packets.is_empty() as u32);
+                            if !packets.is_empty() {
+                                b.u32(packets.len() as u32);
+                                b.u32(BLOCK as u32);
+                            }
                         });
-                        b.sizes(packets.iter().map(|packet| packet.data.len()));
+                        b.sizes(packets);
                         self.chunks(b, number + 1, first);
                     });
                 });
@@ -206,7 +254,7 @@ impl Plan {
     }
 }
 
-fn scale(time: i64, ticks: i64) -> i64 {
+pub(super) fn scale(time: i64, ticks: i64) -> i64 {
     (time * ticks + SECOND / 2) / SECOND
 }
 
@@ -371,30 +419,30 @@ fn sound_entry(b: &mut Bytes) {
 }
 
 #[derive(Default)]
-struct Bytes(Vec<u8>);
+pub(super) struct Bytes(pub Vec<u8>);
 
 impl Bytes {
-    fn raw(&mut self, bytes: &[u8]) {
+    pub fn raw(&mut self, bytes: &[u8]) {
         self.0.extend(bytes);
     }
 
-    fn zeros(&mut self, count: usize) {
+    pub fn zeros(&mut self, count: usize) {
         self.0.resize(self.0.len() + count, 0);
     }
 
-    fn u16(&mut self, value: u16) {
+    pub fn u16(&mut self, value: u16) {
         self.raw(&value.to_be_bytes());
     }
 
-    fn u32(&mut self, value: u32) {
+    pub fn u32(&mut self, value: u32) {
         self.raw(&value.to_be_bytes());
     }
 
-    fn u64(&mut self, value: u64) {
+    pub fn u64(&mut self, value: u64) {
         self.raw(&value.to_be_bytes());
     }
 
-    fn boxed(&mut self, kind: &[u8; 4], fill: impl FnOnce(&mut Self)) {
+    pub fn boxed(&mut self, kind: &[u8; 4], fill: impl FnOnce(&mut Self)) {
         let start = self.0.len();
         self.u32(0);
         self.raw(kind);
@@ -404,23 +452,23 @@ impl Bytes {
     }
 
     /// A box with a version and flags.
-    fn full(&mut self, kind: &[u8; 4], version: u8, flags: u32, fill: impl FnOnce(&mut Self)) {
+    pub fn full(&mut self, kind: &[u8; 4], version: u8, flags: u32, fill: impl FnOnce(&mut Self)) {
         self.boxed(kind, |b| {
             b.u32((version as u32) << 24 | flags);
             fill(b);
         });
     }
 
-    fn sizes(&mut self, sizes: impl ExactSizeIterator<Item = usize>) {
+    pub fn sizes(&mut self, samples: &[Entry]) {
         self.full(b"stsz", 0, 0, |b| {
             b.u32(0);
-            b.u32(sizes.len() as u32);
-            sizes.for_each(|size| b.u32(size as u32));
+            b.u32(samples.len() as u32);
+            samples.iter().for_each(|sample| b.u32(sample.len));
         });
     }
 
     /// No rotation or scaling.
-    fn matrix(&mut self) {
+    pub fn matrix(&mut self) {
         for value in [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
             self.u32(value);
         }

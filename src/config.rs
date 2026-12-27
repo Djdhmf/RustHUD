@@ -1,4 +1,4 @@
-use crate::audio::model::same_path;
+use crate::{audio::model::same_path, replay::quality::Quality};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -14,9 +14,10 @@ pub struct Config {
     pub accent: String,
     pub win_g: bool,
     pub controller_navigation: bool,
-    /// The output in use before the current one, for flipping back.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub previous_output: Option<String>,
+    /// Whether the program may look for new versions and install them by itself.
+    pub update_automatically: bool,
+    /// Whether the welcome page was finished, in this version or a later one.
+    pub set_up: bool,
     /// Tables come last, because TOML puts them after plain values.
     pub replay: Replay,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -30,6 +31,11 @@ pub struct Replay {
     pub seconds: u32,
     pub microphone: bool,
     pub save_hotkey: String,
+    /// Starts and stops a long recording.
+    pub record_hotkey: String,
+    /// How large clips and long recordings are.
+    pub clip_quality: Quality,
+    pub video_quality: Quality,
     /// Where clips go, or `None` for the Videos folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<PathBuf>,
@@ -37,8 +43,16 @@ pub struct Replay {
 
 impl Default for Replay {
     fn default() -> Self {
-        let save_hotkey = "Alt+F8".into();
-        Self { enabled: false, seconds: 60, microphone: false, save_hotkey, folder: None }
+        Self {
+            enabled: false,
+            seconds: 60,
+            microphone: false,
+            save_hotkey: "Alt+F8".into(),
+            record_hotkey: "Alt+F9".into(),
+            clip_quality: Quality::default(),
+            video_quality: Quality::default(),
+            folder: None,
+        }
     }
 }
 
@@ -82,7 +96,8 @@ impl Default for Config {
             accent: DEFAULT_ACCENT.into(),
             win_g: false,
             controller_navigation: false,
-            previous_output: None,
+            update_automatically: true,
+            set_up: false,
             replay: Replay::default(),
             profiles: vec![],
         }
@@ -149,13 +164,14 @@ pub struct ConfigStore {
 struct Editable {
     hotkey: String,
     save_hotkey: String,
+    record_hotkey: String,
     folder: Option<PathBuf>,
 }
 
 impl Editable {
     fn of(config: &Config) -> Self {
-        let Replay { save_hotkey, folder, .. } = config.replay.clone();
-        Self { hotkey: config.hotkey.clone(), save_hotkey, folder }
+        let Replay { save_hotkey, record_hotkey, folder, .. } = config.replay.clone();
+        Self { hotkey: config.hotkey.clone(), save_hotkey, record_hotkey, folder }
     }
 }
 
@@ -195,6 +211,9 @@ impl ConfigStore {
                 }
                 if ours.save_hotkey == self.known.save_hotkey {
                     config.replay.save_hotkey = theirs.save_hotkey;
+                }
+                if ours.record_hotkey == self.known.record_hotkey {
+                    config.replay.record_hotkey = theirs.record_hotkey;
                 }
                 if ours.folder == self.known.folder {
                     config.replay.folder = theirs.folder;
@@ -249,8 +268,16 @@ mod tests {
         assert_eq!(c.accent, "#4CC2FF");
         assert!(!c.win_g);
         assert!(!c.controller_navigation);
+        assert!(c.update_automatically && !c.set_up);
         assert!(!c.replay.enabled && !c.replay.microphone);
         assert_eq!((c.replay.seconds, c.replay.save_hotkey.as_str()), (60, "Alt+F8"));
+        assert_eq!(c.replay.record_hotkey, "Alt+F9");
+        // As sharp as the display, which is what earlier versions recorded.
+        assert_eq!([c.replay.clip_quality, c.replay.video_quality], [Quality::P2160; 2]);
+        let chosen = "[replay]\nclip_quality = '1080p'\nvideo_quality = '720p'";
+        let chosen: Config = toml::from_str(chosen).unwrap();
+        let both = [chosen.replay.clip_quality, chosen.replay.video_quality];
+        assert_eq!(both, [Quality::P1080, Quality::P720]);
         assert_eq!(Replay { seconds: 999_999, ..Replay::default() }.length(), 300);
     }
 
@@ -339,7 +366,6 @@ mod tests {
     fn profiles_round_trip() {
         let (_dir, path) = in_dir(None);
         let mut store = ConfigStore::load(path.clone());
-        store.config.previous_output = Some("x".into());
         store.config.set_profile(profile(r"D:\Games\a.exe"));
         let sound = Some(Sound { id: "{0}.{1}".into(), name: "Headset".into() });
         store.config.set_profile(Profile { sound, best_performance: true, ..profile(r"D:\b.exe") });

@@ -135,15 +135,6 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
-/// The output a flip goes to: the previous one if still there, otherwise the next in the list.
-pub fn flip_target<'a>(all: &'a [Output], now: &str, previous: Option<&str>) -> Option<&'a Output> {
-    let others = |output: &&Output| output.id != now;
-    all.iter().filter(others).find(|output| Some(output.id.as_str()) == previous).or_else(|| {
-        let at = all.iter().position(|output| output.id == now).map_or(0, |at| at + 1);
-        all.iter().cycle().skip(at).take(all.len()).find(others)
-    })
-}
-
 /// Moves a volume by 2% steps, landing on even percentages.
 pub fn step(volume: f32, steps: i32) -> f32 {
     let half = (volume * 1000.0).round() / 20.0;
@@ -239,33 +230,6 @@ mod tests {
         m.hold(None);
         m.update(vec![stream("a", 0.8, 0.6)]);
         assert_eq!(m.rows()[0].volume, 0.8);
-    }
-
-    fn outputs(ids: &[&str]) -> Vec<Output> {
-        ids.iter().map(|id| Output { id: (*id).into(), name: (*id).into() }).collect()
-    }
-
-    fn flip(ids: &[&str], now: &str, previous: Option<&str>) -> Option<String> {
-        flip_target(&outputs(ids), now, previous).map(|o| o.id.clone())
-    }
-
-    #[test]
-    fn flip_prefers_previous_then_next() {
-        assert_eq!(flip(&["a", "b", "c"], "a", Some("c")).as_deref(), Some("c"));
-        assert_eq!(flip(&["a", "b", "c"], "b", None).as_deref(), Some("c"));
-        assert_eq!(flip(&["a", "b", "c"], "c", None).as_deref(), Some("a"));
-        assert_eq!(flip(&["a", "b"], "a", Some("a")).as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn flip_skips_unplugged_previous() {
-        assert_eq!(flip(&["a", "b"], "a", Some("gone")).as_deref(), Some("b"));
-    }
-
-    #[test]
-    fn flip_with_one_output_is_none() {
-        assert_eq!(flip(&["a"], "a", Some("gone")), None);
-        assert_eq!(flip(&[], "a", None), None);
     }
 
     #[test]

@@ -28,19 +28,37 @@ float3 tone(float3 light) {
 }
 
 float3 color(float2 at) {
-    float3 c = source.Sample(linear_clamp, at).rgb;
+    float3 c = source.SampleLevel(linear_clamp, at, 0).rgb;
     if (white <= 0) return saturate(c);
     c = tone(max(c, 0) / white);
     return saturate(c <= 0.0031308 ? c * 12.92 : 1.055 * pow(abs(c), 1 / 2.4) - 0.055);
 }
 
+// The average of everything a target pixel covers. A single sample would skip source pixels when
+// the picture gets smaller, which makes thin lines flicker.
+float3 area(float2 at) {
+    float2 size;
+    source.GetDimensions(size.x, size.y);
+    float2 covered = float2(ddx(at.x), ddy(at.y));
+    float pixels = covered.x * size.x;
+    // Between four pixels, one sample already is their average.
+    int count = abs(pixels - 2) < 0.01 ? 1 : clamp((int)ceil(pixels - 0.01), 1, 6);
+    float3 sum = 0;
+    [loop] for (int y = 0; y < count; y++) {
+        [loop] for (int x = 0; x < count; x++) {
+            sum += color(at + covered * ((float2(x, y) + 0.5) / count - 0.5));
+        }
+    }
+    return sum / (count * count);
+}
+
 // BT.709, limited range.
 float luma(Corner i) : SV_Target {
-    return 16.0 / 255 + 219.0 / 255 * dot(color(i.at), float3(0.2126, 0.7152, 0.0722));
+    return 16.0 / 255 + 219.0 / 255 * dot(area(i.at), float3(0.2126, 0.7152, 0.0722));
 }
 
 float2 chroma(Corner i) : SV_Target {
-    float3 c = color(i.at);
+    float3 c = area(i.at);
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return 128.0 / 255 + 224.0 / 255 * float2((c.b - y) / 1.8556, (c.r - y) / 1.5748);
 }

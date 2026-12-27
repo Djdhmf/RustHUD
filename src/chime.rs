@@ -1,4 +1,4 @@
-//! Two short sounds that answer a key pressed during a game, where a notification may stay unseen.
+//! Short sounds that answer a key pressed during a game, where a notification may stay unseen.
 //! Clips do not contain them, because replay records the game's own sound.
 
 use std::{
@@ -19,10 +19,28 @@ const LOUDNESS: f32 = 0.16;
 static SAVED: LazyLock<Vec<u8>> = LazyLock::new(|| wav([587.33, 880.0]));
 static FAILED: LazyLock<Vec<u8>> = LazyLock::new(|| wav([392.0, 329.63]));
 
-/// Rises for good news and falls for bad news. Returns at once.
-pub fn play(good: bool) {
+static STARTED: LazyLock<Vec<u8>> = LazyLock::new(|| wav([440.0, 587.33]));
+static STOPPED: LazyLock<Vec<u8>> = LazyLock::new(|| wav([587.33, 440.0]));
+
+/// What there is to say. Good news rises, bad news falls and is lower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    Saved,
+    Failed,
+    /// A long recording runs, or is finished.
+    Started,
+    Stopped,
+}
+
+/// Returns at once.
+pub fn play(chime: Chime) {
     // Windows reads the memory while it plays, which a static allows.
-    let sound: &'static [u8] = if good { &SAVED } else { &FAILED };
+    let sound: &'static [u8] = match chime {
+        Chime::Saved => &SAVED,
+        Chime::Failed => &FAILED,
+        Chime::Started => &STARTED,
+        Chime::Stopped => &STOPPED,
+    };
     let flags = SND_MEMORY | SND_ASYNC | SND_NODEFAULT;
     if !unsafe { PlaySoundW(PCWSTR(sound.as_ptr().cast()), None, flags) }.as_bool() {
         tracing::debug!("could not play a sound");
@@ -68,7 +86,7 @@ mod tests {
 
     #[test]
     fn the_sounds_are_valid_short_and_soft() {
-        for file in [&*SAVED, &*FAILED] {
+        for file in [&*SAVED, &*FAILED, &*STARTED, &*STOPPED] {
             let number = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
             assert_eq!(
                 (&file[..4], &file[8..16], &file[36..40]),

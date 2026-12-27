@@ -320,7 +320,6 @@ impl Overlay {
         }
         let same_shape = old.ids() == new.ids()
             && count(&old) == count(new)
-            && old.can_flip == new.can_flip
             && old.output.is_some() == new.output.is_some();
         if same_shape {
             return if self.mixer_open() { self.with_recovery(Self::draw_mixer) } else { Ok(()) };
@@ -667,14 +666,13 @@ impl Overlay {
         let has_output = view.output.is_some();
         let game = self.view.game.as_ref();
         let outputs = game.and_then(|game| game.outputs.as_ref()).map(Vec::len);
-        self.bar.layout =
-            layout::quick_bar(work, dpi, self.view.bar(&self.renderer, view.can_flip));
+        self.bar.layout = layout::quick_bar(work, dpi, self.view.bar(&self.renderer));
         self.profile.layout = layout::profile(work, dpi, self.view.hdr.is_some(), outputs);
         let replay = &self.view.replay;
-        self.replay.layout = layout::replay(work, dpi, replay.can_save, replay.clips.len());
-        let settings = if self.view.welcome { layout::welcome } else { layout::settings };
-        self.settings.layout = settings(work, dpi);
-        self.mixer.layout = layout::mixer(work, dpi, list, self.scroll, has_output, view.can_flip);
+        self.replay.layout =
+            layout::replay(work, dpi, replay.can_save, replay.can_film, replay.clips.len());
+        self.settings.layout = layout::settings(work, dpi, self.view.can_install);
+        self.mixer.layout = layout::mixer(work, dpi, list, self.scroll, has_output);
         for floating in self.main_panels_mut() {
             floating.panel.place(floating.layout.bounds, floating.layout.dpi)?;
         }
@@ -707,8 +705,7 @@ impl Overlay {
         panel.draw(&self.renderer, &self.theme, |c| ui::quick_bar(c, layout, view, state))?;
         if self.settings_open() {
             let Floating { panel, layout, .. } = &self.settings;
-            let paint = if view.welcome { ui::welcome } else { ui::settings };
-            panel.draw(&self.renderer, &self.theme, |c| paint(c, layout, view, state))?;
+            panel.draw(&self.renderer, &self.theme, |c| ui::settings(c, layout, view, state))?;
         }
         if self.profile_open() {
             let Floating { panel, layout, .. } = &self.profile;

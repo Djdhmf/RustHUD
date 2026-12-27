@@ -140,6 +140,16 @@ impl Encoder {
         Ok(())
     }
 
+    /// Asks for a keyframe soon instead of at its usual time. Encoders may ignore it.
+    pub fn ask_for_key(&self) {
+        let asked = self.transform.cast::<ICodecAPI>().and_then(|codec| unsafe {
+            codec.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &number(1))
+        });
+        if let Err(error) = asked {
+            tracing::debug!(%error, "no early keyframe");
+        }
+    }
+
     /// Handles what the encoder has reported and returns finished pictures. Never waits.
     pub fn poll(&mut self) -> Result<Vec<Encoded>> {
         let mut done = vec![];

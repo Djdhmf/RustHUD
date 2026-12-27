@@ -2,7 +2,7 @@
 
 use super::{
     devices,
-    model::{Mixer, Output, Row, flip_target, step},
+    model::{Mixer, Output, Row, step},
     wasapi::{App, Session},
 };
 use crate::overlay::{layout::MASTER, ui::MixerView};
@@ -105,7 +105,6 @@ impl Audio {
         let current = self.session.as_ref().map(Session::output);
         MixerView {
             output: current.map(|output| output.name.clone()),
-            can_flip: current.is_some() && self.outputs.len() > 1,
             master,
             rows,
             outputs: self.list_open.then(|| {
@@ -178,33 +177,21 @@ impl Audio {
         self.list_open ^= true;
     }
 
-    /// Switches to the previous output. Returns the one switched away from.
-    pub fn flip(&mut self, previous: Option<&str>) -> Result<Option<String>> {
-        let Some(session) = &self.session else { return Ok(None) };
-        let target = flip_target(&self.outputs, &session.output().id, previous);
-        match target.map(|output| output.id.clone()) {
-            Some(id) => self.switch_to(&id),
-            None => Ok(None),
-        }
-    }
-
     /// Switches to an output picked from the list and closes the list.
-    pub fn choose(&mut self, index: usize) -> Result<Option<String>> {
+    pub fn choose(&mut self, index: usize) -> Result<()> {
         self.list_open = false;
         match self.outputs.get(index).map(|output| output.id.clone()) {
             Some(id) => self.switch_to(&id),
-            None => Ok(None),
+            None => Ok(()),
         }
     }
 
-    fn switch_to(&mut self, id: &str) -> Result<Option<String>> {
-        let old = self.session.as_ref().map(|session| session.output().id.clone());
-        if old.as_deref() == Some(id) {
-            return Ok(None);
+    fn switch_to(&mut self, id: &str) -> Result<()> {
+        if self.session.as_ref().is_some_and(|session| session.output().id == id) {
+            return Ok(());
         }
         devices::set_default(id)?;
-        self.connect()?;
-        Ok(old)
+        self.connect()
     }
 }
 

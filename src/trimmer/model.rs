@@ -15,7 +15,8 @@ pub const ROW: f32 = 40.0;
 pub const HANDLE: f32 = 10.0;
 /// Everything under the preview: the timeline, up to three tracks, and the space around them.
 const CONTROLS: f32 = 224.0;
-pub const SMALLEST: (f32, f32) = (680.0, 480.0);
+#[cfg(test)]
+const SMALLEST: (f32, f32) = (680.0, 480.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {

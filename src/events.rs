@@ -68,9 +68,13 @@ pub enum PointerAction {
 pub enum Command {
     Toggle,
     Open,
+    /// The ordinary window.
+    OpenWindow,
     OpenSettings,
     ToggleAutostart,
     SaveClip,
+    /// Starts or stops a long recording.
+    ToggleFilm,
     Quit,
 }
 
