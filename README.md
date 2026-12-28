@@ -4,7 +4,7 @@ RustHUD is a small, open source alternative to Xbox Game Bar: a volume mixer for
 
 **[Download rusthud.exe](https://github.com/Djdhmf/RustHUD/releases/latest/download/rusthud.exe)** for Windows 11, then start it. It can install itself, or run from where it is.
 
-> **Version 0.2.0 is new and not fully tested yet.** Long recordings, the app window, installing and automatic updates were added in it. If something goes wrong, please [open an issue](https://github.com/Djdhmf/RustHUD/issues). [Version 0.1.1](https://github.com/Djdhmf/RustHUD/releases/tag/v0.1.1) is still there, without these parts.
+> **Version 0.2.0 is new and not fully tested yet.** It recorded a real game at 1440p for 3 hours and 40 minutes, with clips saved along the way, and its automatic and on-screen tests pass. Not tried yet: a 4K display, many graphics cards, and an update that has to wait for a game to end. If something goes wrong, please [open an issue](https://github.com/Djdhmf/RustHUD/issues). [Version 0.1.1](https://github.com/Djdhmf/RustHUD/releases/tag/v0.1.1) is still there, without these parts.
 
 ![RustHUD on Windows 11: the per-app volume mixer on the left, instant replay on the right](docs/media/overlay.png)
 
@@ -73,10 +73,10 @@ Nobody can promise that an anti-cheat accepts a program, so this page does not e
 
 - Windows 11 only. Replay needs a video encoder on the graphics card that drives the display.
 - Replay records fullscreen and borderless games, not windowed ones, and pauses while another window is in front.
-- Videos take up to about 5 GB an hour at 720p, 9 GB at 1080p and 1440p, and 18 GB at 4K. Recording ends by itself while there is still 1 GB free. Videos over ten minutes open in your own player instead of the window.
+- Videos take up to about 5 GB an hour at 720p, 9 GB at 1080p and 1440p, and 18 GB at 4K. How much depends on the game: 3 hours and 40 minutes at 1440p took 24 GB. Recording ends by itself while there is still 1 GB free. Videos over ten minutes open in your own player instead of the window.
 - Borderless fullscreen is the best setting for a game. In exclusive fullscreen Windows shows nothing over the game: saving a clip works and a short sound confirms it, but the notification waits until you leave fullscreen, and opening the overlay takes you out of it.
 - HDR games are recorded in normal color.
-- Tested on one PC so far. Reports from other graphics cards are welcome.
+- Tested on two PCs so far, on displays up to 2560x1600. Reports from other graphics cards and from 4K displays are welcome.
 
 ## Updates and the internet
 
